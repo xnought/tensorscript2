@@ -19,7 +19,7 @@
   <tr>
     <td width="50%" align="center">
       <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting (Tanks &amp; Temples)</a></b><br/>
-      <sub>32,768 splats · 121 steps/s · 4.9 ms/step · 21.2 dB PSNR in 13s</sub><br/><br/>
+      <sub>32,768 splats · 111 steps/s · 5.3 ms/step · 23.1 dB PSNR in 13s</sub><br/><br/>
       <a href="https://xnought.github.io/tensorscript2/"><img src="assets/3dgs-demo.gif" alt="3D Gaussian Splatting live training in WebGPU" width="100%" /></a>
     </td>
     <td width="50%" align="center">
@@ -50,7 +50,7 @@ Measured on Apple Silicon (live Chromium WebGPU, hardware `timestamp-query`):
 
 | Workload | Config | Speed | GPU Time | VRAM |
 |---|---|---:|---:|---:|
-| **3D Gaussian Splatting** (`train`) | 32,768 splats · 32 views · 512×284 | **121.5 steps/s** | **4.9 ms / step** | ~120 MB |
+| **3D Gaussian Splatting** (`train`) | 32,768 splats · 32 views · 512×284 | **111.0 steps/s** | **5.3 ms / step** | ~120 MB |
 | **Granite-3.1-1B-A400M** (MoE `Q4_0`) | 24L · 32 experts Top-8 (400M active) | **318.4 tok/s** | **2.66 ms / tok** | 0.75 GiB |
 | **OLMoE-1B-7B-0125** (MoE `Q4_0`) | 16L · 64 experts Top-8 (1.3B active) | **172.6 tok/s** | **5.22 ms / tok** | 3.70 GiB |
 | **Tiled `vec4` Matmul** (`1024 × 1024`) | `64×128×16` · `8×8` register upcast | **2.98 TF/s** | **0.72 ms** | — |
@@ -64,12 +64,12 @@ Head-to-head median GPU completion time on the exact same `GPUDevice` ([TensorSc
 
 | Operation | TensorScript v1 | TensorScript v2 | Speedup |
 |---|---:|---:|---:|
-| **Elementwise Chain** (`1M`, 4 fused ops) | 0.92 ms | **0.44 ms** | **2.1×** |
-| **Matmul** (`512 × 512`) | 2.78 ms | **0.84 ms** | **3.3×** |
-| **Matmul** (`1024 × 1024`) | 6.69 ms | **1.33 ms** | **5.0×** |
-| **Row Sum Reduction** (`1024 × 1024`) | 0.31 ms | **0.16 ms** | **1.9×** |
-| **Softmax** (`1024 × 512`) | 0.89 ms | **0.22 ms** | **4.1×** |
-| **2-Layer MLP Forward** (`256×512→512→256`) | 1.11 ms | **0.57 ms** | **2.0×** |
+| **Elementwise Chain** (`1M`, 4 fused ops) | 0.94 ms | **0.44 ms** | **2.1×** |
+| **Matmul** (`512 × 512`) | 2.77 ms | **0.77 ms** | **3.6×** |
+| **Matmul** (`1024 × 1024`) | 6.63 ms | **1.09 ms** | **6.1×** |
+| **Row Sum Reduction** (`1024 × 1024`) | 0.30 ms | **0.17 ms** | **1.8×** |
+| **Softmax** (`1024 × 512`) | 0.86 ms | **0.16 ms** | **5.5×** |
+| **2-Layer MLP Forward** (`256×512→512→256`) | 0.93 ms | **0.38 ms** | **2.4×** |
 
 ---
 
