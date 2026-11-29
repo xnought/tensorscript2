@@ -34,6 +34,7 @@ import {
 } from "./gguf.js";
 import {
   buildArgmaxWGSL,
+  buildFullQkRmsNormWGSL,
   buildGqaDecodeWGSL,
   buildMoeRouterGemvWGSL,
   buildMoeTopKSoftmaxWGSL,
@@ -47,7 +48,7 @@ import {
 import { type ChatMessage, GgufTokenizer } from "./tokenizer.js";
 
 export interface LlmModelConfig {
-  readonly arch: "granitemoe" | "qwen3" | "qwen3moe";
+  readonly arch: "granitemoe" | "olmoe" | "qwen3" | "qwen3moe";
   readonly name: string;
   readonly numLayers: number;
   readonly dim: number;
@@ -64,7 +65,9 @@ export interface LlmModelConfig {
   readonly residualScale: number;
   readonly logitScale: number;
   readonly hasQkNorm: boolean;
+  readonly fullVectorQkNorm: boolean;
   readonly useNeoXRope: boolean;
+  readonly renormTopK: boolean;
   readonly supportsThinking: boolean;
   readonly numExperts: number;
   readonly topK: number;
@@ -163,6 +166,7 @@ export class LlmEngine {
   private readonly wgslRmsNorm: string;
   private readonly wgslWqkv: string;
   private readonly wgslWoRes: string;
+  private readonly wgslFullQkNorm?: string;
   private readonly wgslQkRope: string;
   private readonly wgslGqa: string;
   private readonly wgslLmHead: string;
@@ -244,6 +248,9 @@ export class LlmEngine {
     this.wgslRmsNorm = buildRmsNormWGSL(dim, this.config.rmsEps);
     this.wgslWqkv = buildQ4GemvWGSL(dim, qDim + 2 * kvDim, false);
     this.wgslWoRes = buildQ4GemvWGSL(qDim, dim, false, 1.0, this.config.residualScale);
+    if (this.config.fullVectorQkNorm) {
+      this.wgslFullQkNorm = buildFullQkRmsNormWGSL(qDim, kvDim, this.config.rmsEps);
+    }
     this.wgslQkRope = buildQkRopeKvWriteWGSL(
       nHeads,
       nKvHeads,
@@ -251,7 +258,7 @@ export class LlmEngine {
       maxSeq,
       this.config.ropeFreqBase,
       this.config.rmsEps,
-      this.config.hasQkNorm,
+      this.config.hasQkNorm && !this.config.fullVectorQkNorm,
       this.config.useNeoXRope,
       true,
     );
@@ -266,7 +273,7 @@ export class LlmEngine {
 
     if (numExperts > 0) {
       this.wgslRouterGemv = buildMoeRouterGemvWGSL(dim, numExperts);
-      this.wgslRouterTopK = buildMoeTopKSoftmaxWGSL(numExperts, topK);
+      this.wgslRouterTopK = buildMoeTopKSoftmaxWGSL(numExperts, topK, this.config.renormTopK);
       this.wgslMoeGateUpSwiGlu = buildQ4MoeGateUpSwiGluWGSL(dim, ffnDim);
       this.wgslMoeDownResQ4_0 = buildQ4MoeDownWGSL(
         ffnDim,
@@ -308,7 +315,7 @@ export class LlmEngine {
     const tokenizer = new GgufTokenizer(gguf);
 
     const archRaw = String(gguf.metadata.get("general.architecture") ?? "");
-    if (archRaw !== "granitemoe" && archRaw !== "qwen3" && archRaw !== "qwen3moe") {
+    if (archRaw !== "granitemoe" && archRaw !== "olmoe" && archRaw !== "qwen3" && archRaw !== "qwen3moe") {
       throw new Error(`[LlmEngine] Unsupported GGUF architecture: ${archRaw}`);
     }
     const p = archRaw;
@@ -331,9 +338,15 @@ export class LlmEngine {
     if (!embdInfo) throw new Error("[LlmEngine] Missing token_embd.weight");
     const vocabSize = embdInfo.dims[1]!;
 
+    const rawName = String(gguf.metadata.get("general.name") ?? archRaw);
+    const displayName =
+      archRaw === "olmoe" && rawName === "Open_Instruct_Dev"
+        ? "OLMoE-1B-7B-0125-Instruct"
+        : rawName;
+
     const config: LlmModelConfig = {
       arch: archRaw,
-      name: String(gguf.metadata.get("general.name") ?? archRaw),
+      name: displayName,
       numLayers: getNum("block_count", 24),
       dim,
       ffnDim,
@@ -348,8 +361,10 @@ export class LlmEngine {
       attnScale: getNum("attention.scale", 1.0 / Math.sqrt(headDim)),
       residualScale: getNum("residual_scale", 1.0),
       logitScale: getNum("logit_scale", 1.0),
-      hasQkNorm: archRaw === "qwen3" || archRaw === "qwen3moe",
-      useNeoXRope: archRaw === "qwen3" || archRaw === "qwen3moe",
+      hasQkNorm: archRaw === "qwen3" || archRaw === "qwen3moe" || archRaw === "olmoe",
+      fullVectorQkNorm: archRaw === "olmoe",
+      useNeoXRope: archRaw === "qwen3" || archRaw === "qwen3moe" || archRaw === "olmoe",
+      renormTopK: archRaw !== "olmoe",
       supportsThinking: archRaw === "qwen3" || archRaw === "qwen3moe",
       numExperts: getNum("expert_count", 0),
       topK: getNum("expert_used_count", 0),
@@ -543,13 +558,19 @@ export class LlmEngine {
       );
 
       // 2. QK-Norm + RoPE + KV-cache write + Vectorized GQA Attention
+      if (this.config.fullVectorQkNorm && this.wgslFullQkNorm && L.qNorm && L.kNorm) {
+        push(
+          { key: this.wgslFullQkNorm, wgsl: this.wgslFullQkNorm, buffers: [this.qkvBuf, L.qNorm, L.kNorm], workgroups: [2, 1, 1], label: `l${l}_qknorm` },
+          "attnKv",
+        );
+      }
       const ropeBufs: ManagedBuffer[] = [
         this.qkvBuf,
         this.kCaches[l]!,
         this.vCaches[l]!,
         this.posBuf,
       ];
-      if (L.qNorm && L.kNorm) ropeBufs.push(L.qNorm, L.kNorm);
+      if (!this.config.fullVectorQkNorm && L.qNorm && L.kNorm) ropeBufs.push(L.qNorm, L.kNorm);
       push(
         { key: this.wgslQkRope, wgsl: this.wgslQkRope, buffers: ropeBufs, workgroups: [nHeads + nKvHeads, 1, 1], label: `l${l}_rope_kv` },
         "attnKv",

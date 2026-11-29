@@ -8,7 +8,7 @@ import { createUrlGgufSource } from "../src/llm/gguf.js";
 import { LlmEngine, type LlmKernelEntry, type LlmTokenTrace } from "../src/llm/engine.js";
 import type { ChatMessage } from "../src/llm/tokenizer.js";
 
-type ModelId = "granite";
+type ModelId = "granite" | "olmoe";
 
 interface ModelSpec {
   readonly id: ModelId;
@@ -24,6 +24,13 @@ const MODELS: Record<ModelId, ModelSpec> = {
     localUrl: "/models/granite-3.1-1b-a400m-instruct-Q4_0.gguf",
     remoteUrl:
       "https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF/resolve/main/granite-3.1-1b-a400m-instruct-Q4_0.gguf",
+  },
+  olmoe: {
+    id: "olmoe",
+    label: "OLMOE-1B-7B-0125 (MOE 64x8)",
+    localUrl: "/models/OLMoE-1B-7B-0125-Instruct-Q4_0.gguf",
+    remoteUrl:
+      "https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct-GGUF/resolve/main/OLMoE-1B-7B-0125-Instruct-Q4_0.gguf",
   },
 };
 
@@ -219,6 +226,11 @@ async function openModelSource(spec: ModelSpec) {
 
 async function loadModel(modelId: ModelId): Promise<void> {
   modelSelect.value = modelId;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("model") !== modelId) {
+    url.searchParams.set("model", modelId);
+    window.history.replaceState(null, "", url.toString());
+  }
   const spec = MODELS[modelId];
   bootModelTag.textContent = spec.label;
   bootScreen.classList.remove("boot-hidden", "boot-exit");
@@ -455,4 +467,6 @@ document.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
   }),
 };
 
-void loadModel("granite");
+const initialParam = new URLSearchParams(window.location.search).get("model");
+const initialModel: ModelId = initialParam === "olmoe" ? "olmoe" : "granite";
+void loadModel(initialModel);

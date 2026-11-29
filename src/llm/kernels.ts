@@ -572,6 +572,50 @@ fn main(
 }`;
 }
 
+/**
+ * Full-vector Q and K RMSNorm in-place on packed `qkvBuf` (used by OLMoE where q_norm/k_norm have shape [dim]).
+ * Dispatch: [2, 1, 1], @workgroup_size(256) — wg 0 normalizes Q [0..qDim), wg 1 normalizes K [qDim..qDim+kvDim).
+ */
+export function buildFullQkRmsNormWGSL(qDim: number, kvDim: number, eps: number): string {
+  const qDim4 = qDim / 4;
+  const kvDim4 = kvDim / 4;
+  return `
+@group(0) @binding(0) var<storage, read_write> qkvBuf: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qNormW: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kNormW: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let isQ: bool = wg_id.x == 0u;
+  let tid: u32 = lid.x;
+  let base4: u32 = select(${qDim4}u, 0u, isQ);
+  let len4: u32 = select(${kvDim4}u, ${qDim4}u, isQ);
+  let lenF: f32 = select(${kvDim}.0, ${qDim}.0, isQ);
+
+  var ss: f32 = 0.0;
+  for (var i: u32 = tid; i < len4; i += 256u) {
+    let v = qkvBuf[base4 + i];
+    ss += dot(v, v);
+  }
+  smem[tid] = ss;
+  workgroupBarrier();
+  for (var st: u32 = 128u; st > 0u; st >>= 1u) {
+    if (tid < st) { smem[tid] += smem[tid + st]; }
+    workgroupBarrier();
+  }
+  let invRms: f32 = inverseSqrt(smem[0] / lenF + ${eps});
+  for (var i: u32 = tid; i < len4; i += 256u) {
+    let w = select(kNormW[i], qNormW[i], isQ);
+    qkvBuf[base4 + i] = qkvBuf[base4 + i] * invRms * w;
+  }
+}`;
+}
+
 /** Single-workgroup vectorized vec4<f32> RMSNorm: out[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]. */
 export function buildRmsNormWGSL(dim: number, eps: number): string {
   const dim4 = dim / 4;
@@ -883,8 +927,22 @@ fn main(
  * Uses parallel tree argmax (log2(numExperts) steps per k) instead of serial scan!
  * Dispatch: [1, 1, 1], @workgroup_size(wgSize)
  */
-export function buildMoeTopKSoftmaxWGSL(numExperts: number, topK: number): string {
+export function buildMoeTopKSoftmaxWGSL(
+  numExperts: number,
+  topK: number,
+  renormTopK = true,
+): string {
   const wgSize = Math.min(256, Math.max(32, numExperts));
+  const writeWeightsBlock = renormTopK
+    ? `  if (tid == 0u) {
+    var topSum: f32 = 0.0;
+    for (var k: u32 = 0u; k < ${topK}u; k++) { topSum += topW[k]; }
+    let invTop: f32 = 1.0 / max(topSum, 1e-8);
+    for (var k: u32 = 0u; k < ${topK}u; k++) { outWeights[k] = topW[k] * invTop; }
+  }`
+    : `  if (tid == 0u) {
+    for (var k: u32 = 0u; k < ${topK}u; k++) { outWeights[k] = topW[k]; }
+  }`;
   return `
 @group(0) @binding(0) var<storage, read_write> outIds: array<u32>;
 @group(0) @binding(1) var<storage, read_write> outWeights: array<f32>;
@@ -939,12 +997,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     workgroupBarrier();
   }
 
-  if (tid == 0u) {
-    var topSum: f32 = 0.0;
-    for (var k: u32 = 0u; k < ${topK}u; k++) { topSum += topW[k]; }
-    let invTop: f32 = 1.0 / max(topSum, 1e-8);
-    for (var k: u32 = 0u; k < ${topK}u; k++) { outWeights[k] = topW[k] * invTop; }
-  }
+${writeWeightsBlock}
 }`;
 }
 

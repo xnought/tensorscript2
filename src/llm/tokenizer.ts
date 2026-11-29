@@ -99,6 +99,17 @@ export class GgufTokenizer {
       out += `<|start_of_role|>assistant<|end_of_role|>`;
       return out;
     }
+    if (this.arch === "olmoe") {
+      const eos = this.vocab[this.eosTokenId] ?? "<|endoftext|>";
+      let out = eos;
+      for (const m of messages) {
+        if (m.role === "system") out += `<|system|>\n${m.content}\n`;
+        else if (m.role === "user") out += `<|user|>\n${m.content}\n`;
+        else out += `<|assistant|>\n${m.content}${eos}\n`;
+      }
+      out += `<|assistant|>\n`;
+      return out;
+    }
     // Qwen3 / Qwen3-MoE ChatML format with native <think> reasoning support
     let out = "";
     for (const m of messages) {
