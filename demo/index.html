@@ -1258,7 +1258,8 @@
         color: var(--text-dim);
       }
 
-      #wgsl-code {
+      #wgsl-code,
+      #ir-code {
         margin: 0;
         padding: 10px;
         font-size: 10.5px;
@@ -1573,6 +1574,7 @@
               <div class="tab-group" role="tablist">
                 <button class="tab-btn active" data-ktab="dag">PIPELINE</button>
                 <button class="tab-btn" data-ktab="opts">OPTS</button>
+                <button class="tab-btn" data-ktab="ir">IR</button>
                 <button class="tab-btn" data-ktab="wgsl">WGSL</button>
               </div>
             </div>
@@ -1611,6 +1613,17 @@
               </thead>
               <tbody id="opt-table-body"></tbody>
             </table>
+          </div>
+
+          <div class="kernel-view" id="kview-ir">
+            <div class="wgsl-layout">
+              <div class="wgsl-list" id="ir-list"></div>
+              <div class="wgsl-viewer">
+                <div class="wgsl-meta" id="ir-meta">SELECT A STAGE TO INSPECT IR</div>
+                <div class="wgsl-summary" id="ir-summary"></div>
+                <pre id="ir-code">// Waiting for first compiled step...</pre>
+              </div>
+            </div>
           </div>
 
           <div class="kernel-view" id="kview-wgsl">

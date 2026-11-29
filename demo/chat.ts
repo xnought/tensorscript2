@@ -77,11 +77,16 @@ const kernelCount = $<HTMLSpanElement>("kernel-count");
 const kernelTabs = $<HTMLDivElement>("kernel-tabs");
 const kMetaLeft = $<HTMLSpanElement>("k-meta-left");
 const kMetaRight = $<HTMLSpanElement>("k-meta-right");
+const kOptPasses = $<HTMLDivElement>("k-opt-passes");
+const vtabIr = $<HTMLButtonElement>("vtab-ir");
+const vtabWgsl = $<HTMLButtonElement>("vtab-wgsl");
 const wgslView = $<HTMLPreElement>("wgsl-view");
 
 let ctx: RuntimeContext | null = null;
 let engine: LlmEngine | null = null;
 let kernels: LlmKernelEntry[] = [];
+let selectedKernelIdx = 0;
+let inspectMode: "ir" | "wgsl" = "ir";
 let history: ChatMessage[] = [];
 let generating = false;
 let stopRequested = false;
@@ -163,33 +168,69 @@ function renderMoeGrid(numExperts: number, active?: readonly number[]): void {
   }
 }
 
+function highlightIR(src: string): string {
+  const esc = src
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return esc
+    .replace(/(;[^\n]*)/g, `<span class="wg-cmt">$1</span>`)
+    .replace(
+      /\b(DEFINE_GLOBAL|DEFINE_LOCAL|KERNEL|ALLOCA|STORE|LOAD|BARRIER\.workgroup|REDUCE_TREE\.sum|Q4_GEMV\.\w+|MOE_INDEXED_GEMV\.\w+|MOE_DOWN_WEIGHTED_SUM\.\w+|HOIST_LOCAL|FUSED_RESIDUAL_ADD|SWIGLU_CLAMP|UNPACK_F16|DOT_Q4_2ROW|DOT_Q4_PAIR|RMSNORM\.\S+|ROPE\.\S+|SCATTER|SOFTMAX|TOP_K|RANGE|IF|ELSE|FOR|RET)\b/g,
+      `<span class="wg-kw">$1</span>`,
+    )
+    .replace(/(%[a-zA-Z0-9_]+|@[a-zA-Z0-9_]+)/g, `<span class="wg-attr">$1</span>`)
+    .replace(/\b(f32|u32|i32|bool|vec2|vec3|vec4|array|ptr)\b/g, `<span class="wg-type">$1</span>`);
+}
+
+function renderSelectedKernel(): void {
+  const k = kernels[selectedKernelIdx];
+  if (!k) return;
+  for (let i = 0; i < kernelTabs.children.length; i++) {
+    kernelTabs.children[i]!.classList.toggle("active", i === selectedKernelIdx);
+  }
+  vtabIr.classList.toggle("active", inspectMode === "ir");
+  vtabWgsl.classList.toggle("active", inspectMode === "wgsl");
+  kMetaLeft.textContent = `${k.name} · ${k.dispatchesPerToken}× PER TOKEN`;
+  kMetaRight.textContent = `GRID: [${k.workgroups.join(", ")}]`;
+  kOptPasses.innerHTML =
+    k.passes.length > 0
+      ? k.passes.map((p) => `<span class="opt-badge">${p}</span>`).join("")
+      : `<span class="opt-badge">DIRECT</span>`;
+  wgslView.innerHTML =
+    inspectMode === "ir" ? highlightIR(k.irText.trim()) : highlightWGSL(k.wgsl.trim());
+}
+
+vtabIr.addEventListener("click", () => {
+  inspectMode = "ir";
+  renderSelectedKernel();
+});
+vtabWgsl.addEventListener("click", () => {
+  inspectMode = "wgsl";
+  renderSelectedKernel();
+});
+
 function renderKernelInspector(): void {
   if (!engine) return;
   kernels = engine.getKernelInspection();
-  kernelCount.textContent = `${kernels.length} FUSED SHADERS · ${engine.dispatchesPerToken} DISPATCHES/TOK`;
+  kernelCount.textContent = `${kernels.length} IR KERNELS · ${engine.dispatchesPerToken} DISPATCHES/TOK`;
   kernelTabs.innerHTML = "";
-
-  const selectKernel = (idx: number) => {
-    const k = kernels[idx]!;
-    for (let i = 0; i < kernelTabs.children.length; i++) {
-      kernelTabs.children[i]!.classList.toggle("active", i === idx);
-    }
-    kMetaLeft.textContent = `${k.name} · ${k.dispatchesPerToken}× PER TOKEN`;
-    kMetaRight.textContent = `GRID: [${k.workgroups.join(", ")}]`;
-    wgslView.innerHTML = highlightWGSL(k.wgsl.trim());
-  };
 
   kernels.forEach((k, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "ktab";
     btn.textContent = k.name;
-    btn.addEventListener("click", () => selectKernel(idx));
+    btn.addEventListener("click", () => {
+      selectedKernelIdx = idx;
+      renderSelectedKernel();
+    });
     kernelTabs.appendChild(btn);
   });
 
   const defaultIdx = kernels.findIndex((k) => k.id === "moe_gu");
-  selectKernel(defaultIdx >= 0 ? defaultIdx : 0);
+  selectedKernelIdx = defaultIdx >= 0 ? defaultIdx : 0;
+  renderSelectedKernel();
 }
 
 function updateStagesUI(trace: LlmTokenTrace): void {

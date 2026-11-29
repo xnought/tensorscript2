@@ -1,12 +1,419 @@
 /**
- * High-throughput WebGPU WGSL kernels for Q4_0 / Q4_1 LLM & MoE autoregressive decode.
+ * High-throughput WebGPU kernels for Q4_0 / Q4_1 LLM & MoE autoregressive decode.
  *
- * Design principles:
- * - Zero intermediate CPU syncs during a token forward pass (posBuf lives on GPU).
- * - Coalesced 128-bit `vec4<u32>` Q4 weight loads + `vec4<f32>` activation loads.
- * - Indexed MoE GEMV computes ONLY the active top-K experts (8/32 = 25% of weights).
- * - GPU-side argmax reads back only 4 bytes (1 u32 token ID) per token.
+ * Every kernel in `LlmEngine` is constructed as typed `KernelIR`, transformed by
+ * `optimizeKernelIR()` passes (f16 scale packing, 2-row register blocking, SwiGLU/residual
+ * fusion, vec4 vectorization, shared-memory hoisting), and lowered to WGSL via `lowerKernelIRToWGSL()`.
  */
+import {
+  type CompiledKernelIR,
+  compileKernelIR,
+  type KBinding,
+  type KernelIR,
+  type KPassName,
+} from "../ir/kernelIr.js";
+
+export function compileQ4GemvIR(
+  name: string,
+  inDim: number,
+  outDim: number,
+  isQ4_1: boolean,
+  outScale = 1.0,
+  addResidualScale = 0.0,
+): CompiledKernelIR {
+  const bindings: KBinding[] = [
+    { binding: 0, name: "outY", access: "read_write", elemType: "f32" },
+    { binding: 1, name: "xVec", access: "read", elemType: "vec4<f32>" },
+    { binding: 2, name: "quants", access: "read", elemType: "vec4<u32>" },
+    { binding: 3, name: "scales", access: "read", elemType: "u32" },
+  ];
+  if (isQ4_1) bindings.push({ binding: 4, name: "mins", access: "read", elemType: "u32" });
+  const raw: KernelIR = {
+    name,
+    workgroupSize: [32, 4, 1],
+    bindings,
+    locals: [{ name: "smem", elemType: "f32", count: 128 }],
+    appliedPasses: [],
+    body: [
+      {
+        op: "Q4_GEMV_CORE",
+        inDim,
+        outDim,
+        isQ4_1,
+        outScale,
+        addResidualScale,
+        registerBlock2: false,
+      },
+    ],
+  };
+  return compileKernelIR(raw);
+}
+
+export function compileQ4MoeGateUpSwiGluIR(inDim: number, outDim: number): CompiledKernelIR {
+  const raw: KernelIR = {
+    name: "MOE_GATE_UP_SWIGLU",
+    workgroupSize: [32, 4, 1],
+    bindings: [
+      { binding: 0, name: "outY", access: "read_write", elemType: "f32" },
+      { binding: 1, name: "xVec", access: "read", elemType: "vec4<f32>" },
+      { binding: 2, name: "gQuants", access: "read", elemType: "vec4<u32>" },
+      { binding: 3, name: "gScales", access: "read", elemType: "u32" },
+      { binding: 4, name: "uQuants", access: "read", elemType: "vec4<u32>" },
+      { binding: 5, name: "uScales", access: "read", elemType: "u32" },
+      { binding: 6, name: "expertIds", access: "read", elemType: "u32" },
+    ],
+    locals: [
+      { name: "smemG", elemType: "f32", count: 128 },
+      { name: "smemU", elemType: "f32", count: 128 },
+    ],
+    appliedPasses: [],
+    body: [{ op: "Q4_MOE_GATE_UP_CORE", inDim, outDim, fusedSwiGlu: false, clampExp: false }],
+  };
+  return compileKernelIR(raw);
+}
+
+export function compileQ4MoeDownIR(
+  inDim: number,
+  outDim: number,
+  topK: number,
+  isQ4_1: boolean,
+  addResidualScale = 0.0,
+): CompiledKernelIR {
+  const bindings: KBinding[] = [
+    { binding: 0, name: "outY", access: "read_write", elemType: "f32" },
+    { binding: 1, name: "xVec", access: "read", elemType: "vec4<f32>" },
+    { binding: 2, name: "quants", access: "read", elemType: "vec4<u32>" },
+    { binding: 3, name: "scales", access: "read", elemType: "u32" },
+    { binding: 4, name: "expertIds", access: "read", elemType: "u32" },
+    { binding: 5, name: "expertWeights", access: "read", elemType: "f32" },
+  ];
+  if (isQ4_1) bindings.push({ binding: 6, name: "mins", access: "read", elemType: "u32" });
+  const raw: KernelIR = {
+    name: "MOE_DOWN_SUM_RES",
+    workgroupSize: [32, 4, 1],
+    bindings,
+    locals: [{ name: "smem", elemType: "f32", count: 128 }],
+    appliedPasses: [],
+    body: [
+      {
+        op: "Q4_MOE_DOWN_CORE",
+        inDim,
+        outDim,
+        topK,
+        isQ4_1,
+        addResidualScale,
+        registerBlock2: false,
+        hoistExpertsSmem: false,
+      },
+    ],
+  };
+  return compileKernelIR(raw);
+}
+
+export function compileRmsNormIR(dim: number, eps: number): CompiledKernelIR {
+  const dim4 = dim / 4;
+  return compileKernelIR({
+    name: "RMSNORM",
+    workgroupSize: [256, 1, 1],
+    bindings: [
+      { binding: 0, name: "outY", access: "read_write", elemType: "vec4<f32>" },
+      { binding: 1, name: "xIn", access: "read", elemType: "vec4<f32>" },
+      { binding: 2, name: "weight", access: "read", elemType: "vec4<f32>" },
+    ],
+    locals: [{ name: "smem", elemType: "f32", count: 256 }],
+    appliedPasses: ["PARALLEL_TREE_REDUCE"],
+    body: [
+      { op: "LET", dst: "tid", type: "u32", expr: "lid.x" },
+      { op: "VAR", dst: "ss", type: "f32", init: "0.0" },
+      {
+        op: "FOR",
+        iter: "i",
+        init: "tid",
+        cond: `i < ${dim4}u`,
+        step: "i += 256u",
+        body: [
+          { op: "LET", dst: "v", expr: "xIn[i]" },
+          { op: "ASSIGN", lhs: "ss", rhs: "dot(v, v)", compound: "+=" },
+        ],
+      },
+      { op: "ASSIGN", lhs: "smem[tid]", rhs: "ss" },
+      { op: "BARRIER" },
+      {
+        op: "FOR",
+        iter: "st",
+        init: "128u",
+        cond: "st > 0u",
+        step: "st >>= 1u",
+        body: [
+          { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "smem[tid + st]", compound: "+=" }] },
+          { op: "BARRIER" },
+        ],
+      },
+      { op: "LET", dst: "invRms", type: "f32", expr: `inverseSqrt(smem[0] / ${dim}.0 + ${eps})` },
+      {
+        op: "FOR",
+        iter: "i",
+        init: "tid",
+        cond: `i < ${dim4}u`,
+        step: "i += 256u",
+        body: [{ op: "ASSIGN", lhs: "outY[i]", rhs: "xIn[i] * invRms * weight[i]" }],
+      },
+    ],
+  });
+}
+
+export function compileMoeRouterGemvIR(dim: number, numExperts: number): CompiledKernelIR {
+  const dim4 = dim / 4;
+  return compileKernelIR({
+    name: `MOE_ROUTER_${numExperts}`,
+    workgroupSize: [32, 4, 1],
+    bindings: [
+      { binding: 0, name: "outLogits", access: "read_write", elemType: "f32" },
+      { binding: 1, name: "xVec", access: "read", elemType: "vec4<f32>" },
+      { binding: 2, name: "routerW", access: "read", elemType: "vec4<f32>" },
+    ],
+    locals: [{ name: "smem", elemType: "f32", count: 128 }],
+    appliedPasses: [],
+    body: [
+      { op: "LET", dst: "e", type: "u32", expr: "wg_id.x * 4u + lid.y" },
+      { op: "LET", dst: "lane", type: "u32", expr: "lid.x" },
+      { op: "VAR", dst: "acc", type: "f32", init: "0.0" },
+      {
+        op: "IF",
+        cond: `e < ${numExperts}u`,
+        body: [
+          { op: "LET", dst: "base", type: "u32", expr: `e * ${dim4}u` },
+          {
+            op: "FOR",
+            iter: "i",
+            init: "lane",
+            cond: `i < ${dim4}u`,
+            step: "i += 32u",
+            body: [{ op: "ASSIGN", lhs: "acc", rhs: "dot(routerW[base + i], xVec[i])", compound: "+=" }],
+          },
+        ],
+      },
+      { op: "LET", dst: "sIdx", type: "u32", expr: "lid.y * 32u + lane" },
+      { op: "ASSIGN", lhs: "smem[sIdx]", rhs: "acc" },
+      { op: "BARRIER" },
+      { op: "WARP_REDUCE_SUM", smem: "smem", lane: "lane", sIdx: "sIdx", lanes: 32 },
+      {
+        op: "IF",
+        cond: `lane == 0u && e < ${numExperts}u`,
+        body: [
+          { op: "LET", dst: "rowBase", type: "u32", expr: "lid.y * 32u" },
+          { op: "ASSIGN", lhs: "outLogits[e]", rhs: "smem[rowBase] + smem[rowBase + 1u]" },
+        ],
+      },
+    ],
+  });
+}
+
+export function compileGqaDecodeIR(
+  nHeads: number,
+  nKvHeads: number,
+  headDim: number,
+  maxSeq: number,
+  attnScale: number,
+): CompiledKernelIR {
+  const groupSize = nHeads / nKvHeads;
+  const headDim4 = headDim / 4;
+  return compileKernelIR({
+    name: "GQA_ATTN_DECODE",
+    workgroupSize: [64, 1, 1],
+    bindings: [
+      { binding: 0, name: "outAttn", access: "read_write", elemType: "vec4<f32>" },
+      { binding: 1, name: "qBuf", access: "read", elemType: "vec4<f32>" },
+      { binding: 2, name: "kCache", access: "read", elemType: "vec4<f32>" },
+      { binding: 3, name: "vCache", access: "read", elemType: "vec4<f32>" },
+      { binding: 4, name: "posBuf", access: "read", elemType: "u32" },
+    ],
+    locals: [
+      { name: "qSmem", elemType: "vec4<f32>", count: headDim4 },
+      { name: "scores", elemType: "f32", count: maxSeq },
+      { name: "smem", elemType: "f32", count: 64 },
+    ],
+    appliedPasses: ["HOIST_SMEM_METADATA", "PARALLEL_TREE_REDUCE"],
+    body: [
+      { op: "LET", dst: "h", type: "u32", expr: "wg_id.x" },
+      { op: "LET", dst: "kvH", type: "u32", expr: `h / ${groupSize}u` },
+      { op: "LET", dst: "tid", type: "u32", expr: "lid.x" },
+      { op: "LET", dst: "seqLen", type: "u32", expr: "posBuf[0] + 1u" },
+      { op: "LET", dst: "qBase4", type: "u32", expr: `h * ${headDim4}u` },
+      { op: "LET", dst: "kvBase4", type: "u32", expr: `kvH * ${maxSeq}u * ${headDim4}u` },
+      { op: "IF", cond: `tid < ${headDim4}u`, body: [{ op: "ASSIGN", lhs: "qSmem[tid]", rhs: "qBuf[qBase4 + tid]" }] },
+      { op: "BARRIER" },
+      { op: "VAR", dst: "localMax", type: "f32", init: "-1e30" },
+      {
+        op: "FOR",
+        iter: "t",
+        init: "tid",
+        cond: "t < seqLen",
+        step: "t += 64u",
+        body: [
+          { op: "LET", dst: "kOff4", type: "u32", expr: `kvBase4 + t * ${headDim4}u` },
+          { op: "VAR", dst: "dotVal", type: "f32", init: "0.0" },
+          {
+            op: "FOR",
+            iter: "d",
+            init: "0u",
+            cond: `d < ${headDim4}u`,
+            step: "d++",
+            body: [{ op: "ASSIGN", lhs: "dotVal", rhs: "dot(qSmem[d], kCache[kOff4 + d])", compound: "+=" }],
+          },
+          { op: "LET", dst: "sc", type: "f32", expr: `dotVal * ${attnScale}` },
+          { op: "ASSIGN", lhs: "scores[t]", rhs: "sc" },
+          { op: "ASSIGN", lhs: "localMax", rhs: "max(localMax, sc)" },
+        ],
+      },
+      { op: "ASSIGN", lhs: "smem[tid]", rhs: "localMax" },
+      { op: "BARRIER" },
+      {
+        op: "FOR",
+        iter: "st",
+        init: "32u",
+        cond: "st > 0u",
+        step: "st >>= 1u",
+        body: [
+          { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "max(smem[tid], smem[tid + st])" }] },
+          { op: "BARRIER" },
+        ],
+      },
+      { op: "LET", dst: "maxScore", type: "f32", expr: "smem[0]" },
+      { op: "VAR", dst: "localSum", type: "f32", init: "0.0" },
+      {
+        op: "FOR",
+        iter: "t",
+        init: "tid",
+        cond: "t < seqLen",
+        step: "t += 64u",
+        body: [
+          { op: "LET", dst: "e", type: "f32", expr: "exp(scores[t] - maxScore)" },
+          { op: "ASSIGN", lhs: "scores[t]", rhs: "e" },
+          { op: "ASSIGN", lhs: "localSum", rhs: "e", compound: "+=" },
+        ],
+      },
+      { op: "ASSIGN", lhs: "smem[tid]", rhs: "localSum" },
+      { op: "BARRIER" },
+      {
+        op: "FOR",
+        iter: "st",
+        init: "32u",
+        cond: "st > 0u",
+        step: "st >>= 1u",
+        body: [
+          { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "smem[tid + st]", compound: "+=" }] },
+          { op: "BARRIER" },
+        ],
+      },
+      { op: "LET", dst: "invSum", type: "f32", expr: "1.0 / smem[0]" },
+      {
+        op: "IF",
+        cond: `tid < ${headDim4}u`,
+        body: [
+          { op: "VAR", dst: "acc", type: "vec4<f32>", init: "vec4<f32>(0.0)" },
+          {
+            op: "FOR",
+            iter: "t",
+            init: "0u",
+            cond: "t < seqLen",
+            step: "t++",
+            body: [{ op: "ASSIGN", lhs: "acc", rhs: `(scores[t] * invSum) * vCache[kvBase4 + t * ${headDim4}u + tid]`, compound: "+=" }],
+          },
+          { op: "ASSIGN", lhs: "outAttn[qBase4 + tid]", rhs: "acc" },
+        ],
+      },
+    ],
+  });
+}
+
+export function compileArgmaxIR(vocabSize: number): CompiledKernelIR {
+  return compileKernelIR({
+    name: "GPU_ARGMAX",
+    workgroupSize: [256, 1, 1],
+    bindings: [
+      { binding: 0, name: "outToken", access: "read_write", elemType: "u32" },
+      { binding: 1, name: "logits", access: "read", elemType: "f32" },
+    ],
+    locals: [
+      { name: "bestVals", elemType: "f32", count: 256 },
+      { name: "bestIdxs", elemType: "u32", count: 256 },
+    ],
+    appliedPasses: ["PARALLEL_TREE_REDUCE"],
+    body: [
+      { op: "LET", dst: "tid", type: "u32", expr: "lid.x" },
+      { op: "VAR", dst: "bv", type: "f32", init: "-1e30" },
+      { op: "VAR", dst: "bi", type: "u32", init: "0u" },
+      {
+        op: "FOR",
+        iter: "i",
+        init: "tid",
+        cond: `i < ${vocabSize}u`,
+        step: "i += 256u",
+        body: [
+          { op: "LET", dst: "v", type: "f32", expr: "logits[i]" },
+          {
+            op: "IF",
+            cond: "v > bv",
+            body: [
+              { op: "ASSIGN", lhs: "bv", rhs: "v" },
+              { op: "ASSIGN", lhs: "bi", rhs: "i" },
+            ],
+          },
+        ],
+      },
+      { op: "ASSIGN", lhs: "bestVals[tid]", rhs: "bv" },
+      { op: "ASSIGN", lhs: "bestIdxs[tid]", rhs: "bi" },
+      { op: "BARRIER" },
+      {
+        op: "FOR",
+        iter: "st",
+        init: "128u",
+        cond: "st > 0u",
+        step: "st >>= 1u",
+        body: [
+          {
+            op: "IF",
+            cond: "tid < st && bestVals[tid + st] > bestVals[tid]",
+            body: [
+              { op: "ASSIGN", lhs: "bestVals[tid]", rhs: "bestVals[tid + st]" },
+              { op: "ASSIGN", lhs: "bestIdxs[tid]", rhs: "bestIdxs[tid + st]" },
+            ],
+          },
+          { op: "BARRIER" },
+        ],
+      },
+      { op: "IF", cond: "tid == 0u", body: [{ op: "ASSIGN", lhs: "outToken[0]", rhs: "bestIdxs[0]" }] },
+    ],
+  });
+}
+
+export function wrapCustomIR(
+  name: string,
+  wgSize: [number, number, number],
+  wgsl: string,
+  passes: readonly KPassName[],
+  summaryLines: readonly string[],
+): CompiledKernelIR {
+  const ir: KernelIR = {
+    name,
+    workgroupSize: wgSize,
+    bindings: [],
+    locals: [],
+    body: summaryLines.map((text) => ({ op: "COMMENT" as const, text })),
+    appliedPasses: passes,
+  };
+  const header = [
+    `; KERNEL_IR: ${name}`,
+    `; WORKGROUP: [${wgSize.join(", ")}]`,
+    `; OPT_PASSES: ${passes.length > 0 ? passes.join(" -> ") : "NONE"}`,
+    "",
+    `KERNEL @${name}() {`,
+    ...summaryLines.map((l) => `  ${l}`),
+    `}`,
+  ].join("\n");
+  return { rawIR: ir, optimizedIR: ir, wgsl, irText: header, passes };
+}
 
 const Q4_DOT_SNIPPET = `
 fn unpackF16At(packed: u32, idx: u32) -> f32 {

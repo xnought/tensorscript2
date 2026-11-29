@@ -8,6 +8,15 @@ export {
 export { BufferPool, type PoolStats, type ManagedBuffer } from "./runtime/bufferPool.js";
 export { Executor, type ExecutorStats, type BatchResult } from "./runtime/executor.js";
 export { Op, UOps, numel, shapesEqual, clearUOpCache, type UOp, type DType } from "./ir/uop.js";
+export {
+  compileKernelIR,
+  optimizeKernelIR,
+  lowerKernelIRToWGSL,
+  formatKernelIR,
+  type KernelIR,
+  type CompiledKernelIR,
+  type KPassName,
+} from "./ir/kernelIr.js";
 export { scheduleGraph, type KernelPlan, type SchedulePlan } from "./compiler/scheduler.js";
 export { estimateKernel, type KernelEstimate } from "./compiler/estimates.js";
 export { compileKernelToWGSL, type CompiledKernel, type KernelConfig } from "./compiler/wgsl.js";

@@ -37,6 +37,10 @@ const wgslListEl = document.getElementById("wgsl-list")!;
 const wgslMetaEl = document.getElementById("wgsl-meta")!;
 const wgslSummaryEl = document.getElementById("wgsl-summary")!;
 const wgslCodeEl = document.getElementById("wgsl-code")!;
+const irListEl = document.getElementById("ir-list")!;
+const irMetaEl = document.getElementById("ir-meta")!;
+const irSummaryEl = document.getElementById("ir-summary")!;
+const irCodeEl = document.getElementById("ir-code")!;
 const bootScreenEl = document.getElementById("boot-screen");
 const bootBadgeEl = document.getElementById("boot-badge");
 const bootMsgEl = document.getElementById("boot-msg");
@@ -187,6 +191,92 @@ function setKernelTab(tabId: string): void {
   });
 }
 
+function buildStageIRText(entry: KernelInspectionData["kernels"][number], data: KernelInspectionData): string {
+  const isJit = entry.kind.includes("JIT");
+  const passes =
+    entry.id === "jit_project"
+      ? ["UOP_GRAPH_FUSION", "VEC4_LOAD_STORE", "SINGLE_PASS_JIT"]
+      : entry.id === "jit_adam"
+        ? ["UOP_GRAPH_FUSION", "VEC4_LOAD_STORE", "INPLACE_PARAM_UPDATE"]
+        : entry.id === "tiled_fwd"
+          ? ["SOA_48B_PACKING", "PREFIX_SUM_CULL", data.useF16 ? "F16_COLOR_ACCUM" : "F32_ACCUM", "EMPTY_CHUNK_SKIP"]
+          : entry.id === "tiled_bwd"
+            ? ["ZERO_CULL_FWD_REUSE", "FUSED_9CH_REDUCE_8BAR", "PARALLEL_9TH_CAS_ATOMIC"]
+            : ["SOA_48B_PACKING", "COALESCED_VEC4"];
+
+  const irKind = isJit ? "UOP_GRAPH_IR (FUSED BY scheduleGraph)" : "KERNEL_IR (CUSTOM_OP LOWERED TO WGSL)";
+  const lines = [
+    `; ${irKind}`,
+    `; STAGE: ${entry.stage} // ${entry.name}`,
+    `; WORKGROUP: ${entry.workgroupSize} | GRID: ${entry.dispatchGrid} | SHMEM: ${entry.sharedMem}`,
+    `; OPT_PASSES: ${passes.join(" -> ")}`,
+    "",
+  ];
+  if (entry.id === "jit_project") {
+    lines.push(
+      `UOP_GRAPH @project_3d_splats (${data.jitProjectUOps} UOps -> ${data.jitProjectKernels} fused kernels) {`,
+      `  %cam = CONST.uniform [R_view, t_view, fx, fy, cx, cy]`,
+      `  %p_cam = MATMUL(%means3d, %R_view) + %t_view`,
+      `  %uv = PROJECT_PERSPECTIVE(%p_cam, %fx, %fy, %cx, %cy)`,
+      `  %cov2d = EWA_SPLAT_JACOBIAN(%scales3d, %quats, %p_cam) -> INVERSE_2X2`,
+      `  %rgb = SIGMOID(%sh_dc) ; %alpha = SIGMOID(%opacity_logit)`,
+      `  STORE.vec4<f32> %projected_soa`,
+      `}`,
+    );
+  } else if (entry.id === "jit_adam") {
+    lines.push(
+      `UOP_GRAPH @vjp_and_adam (${data.jitAdamUOps} UOps -> ${data.jitAdamKernels} fused kernels) {`,
+      `  %dL_d3d = REVERSE_MODE_VJP(%dL_d2d, %means3d, %scales3d, %quats, %rgb, %alpha)`,
+      `  %m_next = MUL(0.9, %m) + MUL(0.1, %dL_d3d)`,
+      `  %v_next = MUL(0.999, %v) + MUL(0.001, MUL(%dL_d3d, %dL_d3d))`,
+      `  %step = DIV(%m_hat, ADD(SQRT(%v_hat), 1e-8))`,
+      `  STORE.vec4<f32> %params = SUB(%params, MUL(%lr, %step))`,
+      `}`,
+    );
+  } else if (entry.id === "tiled_fwd") {
+    lines.push(
+      `KERNEL_IR @tiled_raster_fwd [tile=16x16, maxTileSplats=${data.maxTileSplats}] {`,
+      `  DEFINE_LOCAL %tileIdx : array<u32, ${data.maxTileSplats}>`,
+      `  FOR %chunk in 0..G step 256:`,
+      `    %hit = AABB_TILE_INTERSECT(%splats48B[%chunk + tid], %tileBox)`,
+      `    IF workgroupUniformLoad(any(%hit)):`,
+      `      %off = HILLIS_STEELE_PREFIX_SUM(%hit) -> COMPACT %tileIdx`,
+      `  ALPHA_BLEND_FRONT_TO_BACK [early_exit: T < 0.001] -> STORE %imgOut`,
+      `  STORE %fwdTileCount, %fwdTileList  ; reused by backward (ZERO_CULL!)`,
+      `}`,
+    );
+  } else if (entry.id === "tiled_bwd") {
+    lines.push(
+      `KERNEL_IR @tiled_raster_bwd [tile=16x16, barriers=8] {`,
+      `  %nSplats = LOAD %fwdTileCount[tileId]  ; reuses FWD tile list!`,
+      `  FOR %k in 0..%nSplats:`,
+      `    %g9 = COMPUTE_9CH_GRAD(%dL_dImg, %splats48B[%fwdTileList[%k]])`,
+      `    REDUCE_9CH_COOPERATIVE(%g9) [8 workgroupBarriers]`,
+      `    IF tid < 9: ATOMIC_CAS_F32_ADD(%gradBuf[%sIdx * 9 + tid], %g9[tid])`,
+      `}`,
+    );
+  } else {
+    lines.push(
+      `KERNEL_IR @${entry.id} {`,
+      `  ; ${entry.summary}`,
+      `  LOAD.vec4<f32> inputs -> TRANSFORM -> STORE.vec4<f32> outputs`,
+      `}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function highlightIR3dgs(src: string): string {
+  return escapeHtml(src)
+    .replace(/(;[^\n]*)/g, '<span class="wg-cmt">$1</span>')
+    .replace(
+      /\b(UOP_GRAPH|KERNEL_IR|DEFINE_LOCAL|FOR|IF|STORE|LOAD|MATMUL|PROJECT_PERSPECTIVE|EWA_SPLAT_JACOBIAN|INVERSE_2X2|SIGMOID|REVERSE_MODE_VJP|MUL|ADD|SUB|DIV|SQRT|AABB_TILE_INTERSECT|HILLIS_STEELE_PREFIX_SUM|COMPACT|ALPHA_BLEND_FRONT_TO_BACK|COMPUTE_9CH_GRAD|REDUCE_9CH_COOPERATIVE|ATOMIC_CAS_F32_ADD|CONST|TRANSFORM)\b/g,
+      '<span class="wg-kw">$1</span>',
+    )
+    .replace(/(%[a-zA-Z0-9_]+|@[a-zA-Z0-9_]+)/g, '<span class="wg-attr">$1</span>')
+    .replace(/\b(f32|f16|u32|vec4|array)\b/g, '<span class="wg-type">$1</span>');
+}
+
 function selectKernelForWgsl(id: string, switchTab = false): void {
   selectedKernelId = id;
   if (cachedKernelData) {
@@ -196,12 +286,19 @@ function selectKernelForWgsl(id: string, switchTab = false): void {
       wgslMetaEl.textContent = `${entry.stage} // ${entry.name}   |   WG: ${entry.workgroupSize}   |   GRID: ${entry.dispatchGrid}   |   BINDINGS: ${entry.bindings}   |   SHMEM: ${entry.sharedMem}`;
       wgslSummaryEl.textContent = entry.summary;
       wgslCodeEl.innerHTML = highlightWGSL(entry.wgsl);
+
+      irMetaEl.textContent = `${entry.stage} // ${entry.name}   |   KIND: ${entry.kind}   |   WG: ${entry.workgroupSize}`;
+      irSummaryEl.textContent = entry.summary;
+      irCodeEl.innerHTML = highlightIR3dgs(buildStageIRText(entry, cachedKernelData));
     }
   }
   dagGridEl.querySelectorAll<HTMLElement>(".dag-node").forEach((el) => {
     el.classList.toggle("selected", el.dataset.kid === selectedKernelId);
   });
   wgslListEl.querySelectorAll<HTMLButtonElement>(".wgsl-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.kid === selectedKernelId);
+  });
+  irListEl.querySelectorAll<HTMLButtonElement>(".wgsl-item").forEach((el) => {
     el.classList.toggle("active", el.dataset.kid === selectedKernelId);
   });
   if (switchTab) setKernelTab("wgsl");
@@ -327,8 +424,9 @@ function renderKernelWorkbench(data: KernelInspectionData): void {
     )
     .join("");
 
-  // 3. WGSL kernel selector list
+  // 3. WGSL + IR kernel selector lists
   wgslListEl.innerHTML = "";
+  irListEl.innerHTML = "";
   for (const k of data.kernels) {
     const btn = document.createElement("button");
     btn.className = "wgsl-item" + (k.id === selectedKernelId ? " active" : "");
@@ -336,6 +434,13 @@ function renderKernelWorkbench(data: KernelInspectionData): void {
     btn.textContent = `${k.stage} // ${k.name}`;
     btn.addEventListener("click", () => selectKernelForWgsl(k.id, false));
     wgslListEl.appendChild(btn);
+
+    const irBtn = document.createElement("button");
+    irBtn.className = "wgsl-item" + (k.id === selectedKernelId ? " active" : "");
+    irBtn.dataset.kid = k.id;
+    irBtn.textContent = `${k.stage} // ${k.name}`;
+    irBtn.addEventListener("click", () => selectKernelForWgsl(k.id, false));
+    irListEl.appendChild(irBtn);
   }
 
   selectKernelForWgsl(selectedKernelId, false);

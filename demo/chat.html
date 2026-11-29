@@ -428,6 +428,37 @@
         color: var(--green);
         background: rgba(126, 231, 135, 0.1);
       }
+      .view-toggle { display: flex; gap: 4px; }
+      .vtab {
+        font-size: 9px;
+        padding: 2px 7px;
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+      }
+      .vtab.active {
+        border-color: var(--green);
+        color: var(--green);
+        background: rgba(126, 231, 135, 0.14);
+      }
+      .opt-passes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 5px 10px;
+        background: #030704;
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+      }
+      .opt-badge {
+        font-size: 9px;
+        padding: 1px 6px;
+        border: 1px solid var(--border-strong);
+        background: rgba(126, 231, 135, 0.08);
+        color: var(--green);
+        letter-spacing: 0.06em;
+      }
       .kernel-meta {
         padding: 5px 10px;
         background: #040805;
@@ -606,14 +637,21 @@
 
           <div class="card kernels-card">
             <div class="card-head">
-              <span>COMPILED WGSL KERNELS</span>
-              <span class="card-head-meta" id="kernel-count">0 SHADERS</span>
+              <span>COMPILED IR &amp; WGSL KERNELS</span>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="card-head-meta" id="kernel-count">0 SHADERS</span>
+                <div class="view-toggle">
+                  <button type="button" class="vtab active" id="vtab-ir">KERNEL IR</button>
+                  <button type="button" class="vtab" id="vtab-wgsl">WGSL</button>
+                </div>
+              </div>
             </div>
             <div class="kernel-tabs" id="kernel-tabs"></div>
             <div class="kernel-meta">
               <span id="k-meta-left">SELECT KERNEL</span>
               <span id="k-meta-right">GRID: --</span>
             </div>
+            <div class="opt-passes" id="k-opt-passes"></div>
             <pre id="wgsl-view"></pre>
           </div>
         </section>

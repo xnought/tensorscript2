@@ -14,6 +14,7 @@
  * - Pre-allocated static KV-cache and scratch buffers (0 per-token allocations, 0 leaks).
  * - Full hardware WebGPU timestamp-query stage breakdown when `profileGpu = true`.
  */
+import type { CompiledKernelIR, KPassName } from "../ir/kernelIr.js";
 import type { ManagedBuffer } from "../runtime/bufferPool.js";
 import type { RuntimeContext } from "../runtime/device.js";
 import type { DispatchSpec, PreparedDispatch } from "../runtime/executor.js";
@@ -25,7 +26,6 @@ import {
   dequantQ6KRow,
   type GgufFile,
   type GgufSource,
-  type GgufTensorInfo,
   GgmlType,
   type PackedQ4Tensor,
   parseGgufFromSource,
@@ -33,17 +33,18 @@ import {
   repackQ4Bytes,
 } from "./gguf.js";
 import {
-  buildArgmaxWGSL,
   buildFullQkRmsNormWGSL,
-  buildGqaDecodeWGSL,
-  buildMoeRouterGemvWGSL,
   buildMoeTopKSoftmaxWGSL,
   buildQ4GateUpSwiGluWGSL,
-  buildQ4GemvWGSL,
-  buildQ4MoeDownWGSL,
-  buildQ4MoeGateUpSwiGluWGSL,
   buildQkRopeKvWriteWGSL,
-  buildRmsNormWGSL,
+  compileArgmaxIR,
+  compileGqaDecodeIR,
+  compileMoeRouterGemvIR,
+  compileQ4GemvIR,
+  compileQ4MoeDownIR,
+  compileQ4MoeGateUpSwiGluIR,
+  compileRmsNormIR,
+  wrapCustomIR,
 } from "./kernels.js";
 import { type ChatMessage, GgufTokenizer } from "./tokenizer.js";
 
@@ -80,6 +81,8 @@ export interface LlmKernelEntry {
   readonly dispatchesPerToken: number;
   readonly workgroups: [number, number, number];
   readonly wgsl: string;
+  readonly irText: string;
+  readonly passes: readonly KPassName[];
 }
 
 export interface LlmTokenTrace {
@@ -162,25 +165,25 @@ export class LlmEngine {
   private readonly posBuf: ManagedBuffer;
   private readonly posU32 = new Uint32Array(1);
 
-  // Pre-built WGSL shader strings
-  private readonly wgslRmsNorm: string;
-  private readonly wgslWqkv: string;
-  private readonly wgslWoRes: string;
-  private readonly wgslFullQkNorm?: string;
-  private readonly wgslQkRope: string;
-  private readonly wgslGqa: string;
-  private readonly wgslLmHead: string;
-  private readonly wgslArgmax: string;
-  // Dense FFN shaders
-  private readonly wgslGateUpSwiGlu?: string;
-  private readonly wgslDownResQ4_0?: string;
-  private readonly wgslDownResQ4_1?: string;
-  // MoE shaders
-  private readonly wgslRouterGemv?: string;
-  private readonly wgslRouterTopK?: string;
-  private readonly wgslMoeGateUpSwiGlu?: string;
-  private readonly wgslMoeDownResQ4_0?: string;
-  private readonly wgslMoeDownResQ4_1?: string;
+  // Compiled KernelIR programs (KernelIR -> optimizeKernelIR() -> lowerKernelIRToWGSL())
+  private readonly irRmsNorm: CompiledKernelIR;
+  private readonly irWqkv: CompiledKernelIR;
+  private readonly irWoRes: CompiledKernelIR;
+  private readonly irFullQkNorm?: CompiledKernelIR;
+  private readonly irQkRope: CompiledKernelIR;
+  private readonly irGqa: CompiledKernelIR;
+  private readonly irLmHead: CompiledKernelIR;
+  private readonly irArgmax: CompiledKernelIR;
+  // Dense FFN
+  private readonly irGateUpSwiGlu?: CompiledKernelIR;
+  private readonly irDownResQ4_0?: CompiledKernelIR;
+  private readonly irDownResQ4_1?: CompiledKernelIR;
+  // MoE
+  private readonly irRouterGemv?: CompiledKernelIR;
+  private readonly irRouterTopK?: CompiledKernelIR;
+  private readonly irMoeGateUpSwiGlu?: CompiledKernelIR;
+  private readonly irMoeDownResQ4_0?: CompiledKernelIR;
+  private readonly irMoeDownResQ4_1?: CompiledKernelIR;
 
   // Pre-built & pre-bound dispatch plan (reused every single token with ZERO per-token allocations!)
   private readonly tokenDispatches: DispatchSpec[] = [];
@@ -244,14 +247,18 @@ export class LlmEngine {
     this.tokenOutBuf = alloc(4);
     this.posBuf = alloc(4);
 
-    // Compile fused WGSL shaders
-    this.wgslRmsNorm = buildRmsNormWGSL(dim, this.config.rmsEps);
-    this.wgslWqkv = buildQ4GemvWGSL(dim, qDim + 2 * kvDim, false);
-    this.wgslWoRes = buildQ4GemvWGSL(qDim, dim, false, 1.0, this.config.residualScale);
+    // Compile all kernels through KernelIR -> optimizeKernelIR() -> lowerKernelIRToWGSL()
+    this.irRmsNorm = compileRmsNormIR(dim, this.config.rmsEps);
+    this.irWqkv = compileQ4GemvIR("Q4_FUSED_QKV", dim, qDim + 2 * kvDim, false);
+    this.irWoRes = compileQ4GemvIR("Q4_OUT_RESIDUAL", qDim, dim, false, 1.0, this.config.residualScale);
     if (this.config.fullVectorQkNorm) {
-      this.wgslFullQkNorm = buildFullQkRmsNormWGSL(qDim, kvDim, this.config.rmsEps);
+      const wgsl = buildFullQkRmsNormWGSL(qDim, kvDim, this.config.rmsEps);
+      this.irFullQkNorm = wrapCustomIR("FULL_QK_RMSNORM", [256, 1, 1], wgsl, ["VECTORIZE_VEC4", "PARALLEL_TREE_REDUCE"], [
+        `RMSNORM.vec4<f32> qkvBuf[0..${qDim / 4}) * qNormW (wg_id.x == 0)`,
+        `RMSNORM.vec4<f32> qkvBuf[${qDim / 4}..${(qDim + kvDim) / 4}) * kNormW (wg_id.x == 1)`,
+      ]);
     }
-    this.wgslQkRope = buildQkRopeKvWriteWGSL(
+    const ropeWgsl = buildQkRopeKvWriteWGSL(
       nHeads,
       nKvHeads,
       headDim,
@@ -262,37 +269,53 @@ export class LlmEngine {
       this.config.useNeoXRope,
       true,
     );
-    this.wgslGqa = buildGqaDecodeWGSL(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale);
-    this.wgslLmHead = buildQ4GemvWGSL(
+    this.irQkRope = wrapCustomIR(
+      this.config.hasQkNorm && !this.config.fullVectorQkNorm ? "QK_NORM_ROPE_KV" : "ROPE_KV_WRITE",
+      [headDim, 1, 1],
+      ropeWgsl,
+      ["HOIST_SMEM_METADATA"],
+      [
+        `ROPE.${this.config.useNeoXRope ? "neox_split_half" : "interleaved"} [heads=${nHeads}/${nKvHeads}, headDim=${headDim}, base=${this.config.ropeFreqBase}]`,
+        `SCATTER kCache[kvH, posBuf[0], :], vCache[kvH, posBuf[0], :]`,
+      ],
+    );
+    this.irGqa = compileGqaDecodeIR(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale);
+    this.irLmHead = compileQ4GemvIR(
+      "Q4_LM_HEAD",
       dim,
       vocabSize,
       this.lmHead.isQ4_1,
       1.0 / this.config.logitScale,
     );
-    this.wgslArgmax = buildArgmaxWGSL(vocabSize);
+    this.irArgmax = compileArgmaxIR(vocabSize);
 
     if (numExperts > 0) {
-      this.wgslRouterGemv = buildMoeRouterGemvWGSL(dim, numExperts);
-      this.wgslRouterTopK = buildMoeTopKSoftmaxWGSL(numExperts, topK, this.config.renormTopK);
-      this.wgslMoeGateUpSwiGlu = buildQ4MoeGateUpSwiGluWGSL(dim, ffnDim);
-      this.wgslMoeDownResQ4_0 = buildQ4MoeDownWGSL(
-        ffnDim,
-        dim,
-        topK,
-        false,
-        this.config.residualScale,
+      this.irRouterGemv = compileMoeRouterGemvIR(dim, numExperts);
+      const topKWgsl = buildMoeTopKSoftmaxWGSL(numExperts, topK, this.config.renormTopK);
+      this.irRouterTopK = wrapCustomIR(
+        `MOE_TOPK_${numExperts}X${topK}`,
+        [Math.min(256, Math.max(32, numExperts)), 1, 1],
+        topKWgsl,
+        ["PARALLEL_TREE_REDUCE"],
+        [
+          `SOFTMAX inLogits[0..${numExperts - 1}] -> TOP_K(${topK}, renorm=${this.config.renormTopK})`,
+          `STORE outIds[0..${topK - 1}], outWeights[0..${topK - 1}]`,
+        ],
       );
-      this.wgslMoeDownResQ4_1 = buildQ4MoeDownWGSL(
-        ffnDim,
-        dim,
-        topK,
-        true,
-        this.config.residualScale,
-      );
+      this.irMoeGateUpSwiGlu = compileQ4MoeGateUpSwiGluIR(dim, ffnDim);
+      this.irMoeDownResQ4_0 = compileQ4MoeDownIR(ffnDim, dim, topK, false, this.config.residualScale);
+      this.irMoeDownResQ4_1 = compileQ4MoeDownIR(ffnDim, dim, topK, true, this.config.residualScale);
     } else {
-      this.wgslGateUpSwiGlu = buildQ4GateUpSwiGluWGSL(dim, ffnDim);
-      this.wgslDownResQ4_0 = buildQ4GemvWGSL(ffnDim, dim, false, 1.0, this.config.residualScale);
-      this.wgslDownResQ4_1 = buildQ4GemvWGSL(ffnDim, dim, true, 1.0, this.config.residualScale);
+      const guWgsl = buildQ4GateUpSwiGluWGSL(dim, ffnDim);
+      this.irGateUpSwiGlu = wrapCustomIR(
+        "Q4_GATE_UP_SWIGLU",
+        [32, 4, 1],
+        guWgsl,
+        ["PACK_F16_SCALES", "FUSE_GATE_UP_SWIGLU", "SWIGLU_EXP_CLAMP"],
+        [`FUSED Q4_GEMV(gate, up) -> SWIGLU_CLAMP -> outY[0..${ffnDim - 1}]`],
+      );
+      this.irDownResQ4_0 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, false, 1.0, this.config.residualScale);
+      this.irDownResQ4_1 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, true, 1.0, this.config.residualScale);
     }
 
     this.buildTokenDispatchPlan();
@@ -549,18 +572,18 @@ export class LlmEngine {
       const L = this.layers[l]!;
       // 1. Attention RMSNorm + Fused Q+K+V projection (1 dispatch instead of 3!)
       push(
-        { key: this.wgslRmsNorm, wgsl: this.wgslRmsNorm, buffers: [this.normBuf, this.xBuf, L.attnNorm], workgroups: [1, 1, 1], label: `l${l}_anorm` },
+        { key: this.irRmsNorm.wgsl, wgsl: this.irRmsNorm.wgsl, buffers: [this.normBuf, this.xBuf, L.attnNorm], workgroups: [1, 1, 1], label: `l${l}_anorm` },
         "attnProj",
       );
       push(
-        { key: this.wgslWqkv, wgsl: this.wgslWqkv, buffers: q4Bufs(this.qkvBuf, this.normBuf, L.wqkv), workgroups: gridForQ4Gemv(qDim + 2 * kvDim), label: `l${l}_qkv` },
+        { key: this.irWqkv.wgsl, wgsl: this.irWqkv.wgsl, buffers: q4Bufs(this.qkvBuf, this.normBuf, L.wqkv), workgroups: gridForQ4Gemv(qDim + 2 * kvDim), label: `l${l}_qkv` },
         "attnProj",
       );
 
       // 2. QK-Norm + RoPE + KV-cache write + Vectorized GQA Attention
-      if (this.config.fullVectorQkNorm && this.wgslFullQkNorm && L.qNorm && L.kNorm) {
+      if (this.config.fullVectorQkNorm && this.irFullQkNorm && L.qNorm && L.kNorm) {
         push(
-          { key: this.wgslFullQkNorm, wgsl: this.wgslFullQkNorm, buffers: [this.qkvBuf, L.qNorm, L.kNorm], workgroups: [2, 1, 1], label: `l${l}_qknorm` },
+          { key: this.irFullQkNorm.wgsl, wgsl: this.irFullQkNorm.wgsl, buffers: [this.qkvBuf, L.qNorm, L.kNorm], workgroups: [2, 1, 1], label: `l${l}_qknorm` },
           "attnKv",
         );
       }
@@ -572,23 +595,23 @@ export class LlmEngine {
       ];
       if (!this.config.fullVectorQkNorm && L.qNorm && L.kNorm) ropeBufs.push(L.qNorm, L.kNorm);
       push(
-        { key: this.wgslQkRope, wgsl: this.wgslQkRope, buffers: ropeBufs, workgroups: [nHeads + nKvHeads, 1, 1], label: `l${l}_rope_kv` },
+        { key: this.irQkRope.wgsl, wgsl: this.irQkRope.wgsl, buffers: ropeBufs, workgroups: [nHeads + nKvHeads, 1, 1], label: `l${l}_rope_kv` },
         "attnKv",
       );
       push(
-        { key: this.wgslGqa, wgsl: this.wgslGqa, buffers: [this.attnOutBuf, this.qkvBuf, this.kCaches[l]!, this.vCaches[l]!, this.posBuf], workgroups: [nHeads, 1, 1], label: `l${l}_gqa` },
+        { key: this.irGqa.wgsl, wgsl: this.irGqa.wgsl, buffers: [this.attnOutBuf, this.qkvBuf, this.kCaches[l]!, this.vCaches[l]!, this.posBuf], workgroups: [nHeads, 1, 1], label: `l${l}_gqa` },
         "attnKv",
       );
 
       // 3. Fused Attention output projection + residual add directly into xBuf
       push(
-        { key: this.wgslWoRes, wgsl: this.wgslWoRes, buffers: q4Bufs(this.xBuf, this.attnOutBuf, L.wo), workgroups: gridForQ4Gemv(dim), label: `l${l}_wo_res` },
+        { key: this.irWoRes.wgsl, wgsl: this.irWoRes.wgsl, buffers: q4Bufs(this.xBuf, this.attnOutBuf, L.wo), workgroups: gridForQ4Gemv(dim), label: `l${l}_wo_res` },
         "attnProj",
       );
 
       // 4. FFN / MoE RMSNorm
       push(
-        { key: this.wgslRmsNorm, wgsl: this.wgslRmsNorm, buffers: [this.normBuf, this.xBuf, L.ffnNorm], workgroups: [1, 1, 1], label: `l${l}_fnorm` },
+        { key: this.irRmsNorm.wgsl, wgsl: this.irRmsNorm.wgsl, buffers: [this.normBuf, this.xBuf, L.ffnNorm], workgroups: [1, 1, 1], label: `l${l}_fnorm` },
         "ffnMoe",
       );
 
@@ -596,8 +619,8 @@ export class LlmEngine {
         // Coalesced Multi-WG MoE Router GEMV -> Softmax Top-K -> Fused Gate+Up+SwiGLU -> Fused Down+Sum+Res
         push(
           {
-            key: this.wgslRouterGemv!,
-            wgsl: this.wgslRouterGemv!,
+            key: this.irRouterGemv!.wgsl,
+            wgsl: this.irRouterGemv!.wgsl,
             buffers: [this.routerLogitsBuf!, this.normBuf, L.routerW!],
             workgroups: [Math.ceil(numExperts / 4), 1, 1],
             label: `l${l}_router_gemv`,
@@ -606,8 +629,8 @@ export class LlmEngine {
         );
         push(
           {
-            key: this.wgslRouterTopK!,
-            wgsl: this.wgslRouterTopK!,
+            key: this.irRouterTopK!.wgsl,
+            wgsl: this.irRouterTopK!.wgsl,
             buffers: [this.expertIdsBuf!, this.expertWeightsBuf!, this.routerLogitsBuf!],
             workgroups: [1, 1, 1],
             label: `l${l}_router_topk`,
@@ -616,8 +639,8 @@ export class LlmEngine {
         );
         push(
           {
-            key: this.wgslMoeGateUpSwiGlu!,
-            wgsl: this.wgslMoeGateUpSwiGlu!,
+            key: this.irMoeGateUpSwiGlu!.wgsl,
+            wgsl: this.irMoeGateUpSwiGlu!.wgsl,
             buffers: [
               this.ffnActBuf,
               this.normBuf,
@@ -632,7 +655,7 @@ export class LlmEngine {
           },
           "ffnMoe",
         );
-        const downWgsl = L.wDownExps!.isQ4_1 ? this.wgslMoeDownResQ4_1! : this.wgslMoeDownResQ4_0!;
+        const downIr = L.wDownExps!.isQ4_1 ? this.irMoeDownResQ4_1! : this.irMoeDownResQ4_0!;
         const downBufs: ManagedBuffer[] = [
           this.xBuf,
           this.ffnActBuf,
@@ -643,15 +666,15 @@ export class LlmEngine {
         ];
         if (L.wDownExps!.isQ4_1 && L.wDownExps!.mins) downBufs.push(L.wDownExps!.mins);
         push(
-          { key: downWgsl, wgsl: downWgsl, buffers: downBufs, workgroups: [Math.ceil(dim / 8), 1, 1], label: `l${l}_moe_down_res` },
+          { key: downIr.wgsl, wgsl: downIr.wgsl, buffers: downBufs, workgroups: [Math.ceil(dim / 8), 1, 1], label: `l${l}_moe_down_res` },
           "ffnMoe",
         );
       } else {
         // Fused Dense Gate+Up+SwiGLU -> Fused Down+Residual
         push(
           {
-            key: this.wgslGateUpSwiGlu!,
-            wgsl: this.wgslGateUpSwiGlu!,
+            key: this.irGateUpSwiGlu!.wgsl,
+            wgsl: this.irGateUpSwiGlu!.wgsl,
             buffers: [
               this.ffnActBuf,
               this.normBuf,
@@ -665,9 +688,9 @@ export class LlmEngine {
           },
           "ffnMoe",
         );
-        const downWgsl = L.wDown!.isQ4_1 ? this.wgslDownResQ4_1! : this.wgslDownResQ4_0!;
+        const downIr = L.wDown!.isQ4_1 ? this.irDownResQ4_1! : this.irDownResQ4_0!;
         push(
-          { key: downWgsl, wgsl: downWgsl, buffers: q4Bufs(this.xBuf, this.ffnActBuf, L.wDown!), workgroups: gridForQ4Gemv(dim), label: `l${l}_down_res` },
+          { key: downIr.wgsl, wgsl: downIr.wgsl, buffers: q4Bufs(this.xBuf, this.ffnActBuf, L.wDown!), workgroups: gridForQ4Gemv(dim), label: `l${l}_down_res` },
           "ffnMoe",
         );
       }
@@ -675,15 +698,15 @@ export class LlmEngine {
 
     // 5. Final RMSNorm + LM Head + GPU Argmax
     push(
-      { key: this.wgslRmsNorm, wgsl: this.wgslRmsNorm, buffers: [this.normBuf, this.xBuf, this.outputNorm], workgroups: [1, 1, 1], label: "final_norm" },
+      { key: this.irRmsNorm.wgsl, wgsl: this.irRmsNorm.wgsl, buffers: [this.normBuf, this.xBuf, this.outputNorm], workgroups: [1, 1, 1], label: "final_norm" },
       "lmHead",
     );
     push(
-      { key: this.wgslLmHead, wgsl: this.wgslLmHead, buffers: q4Bufs(this.logitsBuf, this.normBuf, this.lmHead), workgroups: gridForQ4Gemv(vocabSize), label: "lm_head" },
+      { key: this.irLmHead.wgsl, wgsl: this.irLmHead.wgsl, buffers: q4Bufs(this.logitsBuf, this.normBuf, this.lmHead), workgroups: gridForQ4Gemv(vocabSize), label: "lm_head" },
       "lmHead",
     );
     push(
-      { key: this.wgslArgmax, wgsl: this.wgslArgmax, buffers: [this.tokenOutBuf, this.logitsBuf], workgroups: [1, 1, 1], label: "argmax" },
+      { key: this.irArgmax.wgsl, wgsl: this.irArgmax.wgsl, buffers: [this.tokenOutBuf, this.logitsBuf], workgroups: [1, 1, 1], label: "argmax" },
       "lmHead",
     );
   }
@@ -704,33 +727,56 @@ export class LlmEngine {
     return this._vramBytes;
   }
 
-  /** Return all unique compiled WGSL kernels in execution order for the Mission Control inspector. */
+  /** Return all unique compiled KernelIR + WGSL entries in execution order for the Mission Control inspector. */
   getKernelInspection(): LlmKernelEntry[] {
     const { dim, ffnDim, nHeads, nKvHeads, vocabSize, numLayers, numExperts, topK } = this.config;
     const qDim = nHeads * this.config.headDim;
     const kvDim = nKvHeads * this.config.headDim;
+    const mk = (
+      id: string,
+      name: string,
+      stage: LlmKernelEntry["stage"],
+      dispatchesPerToken: number,
+      workgroups: [number, number, number],
+      ir: CompiledKernelIR,
+    ): LlmKernelEntry => ({
+      id,
+      name,
+      stage,
+      dispatchesPerToken,
+      workgroups,
+      wgsl: ir.wgsl,
+      irText: ir.irText,
+      passes: ir.passes,
+    });
+
     const entries: LlmKernelEntry[] = [
-      { id: "rmsnorm", name: "RMSNORM", stage: "attnProj", dispatchesPerToken: numLayers * 2 + 1, workgroups: [1, 1, 1], wgsl: this.wgslRmsNorm },
-      { id: "q4_qkv", name: "Q4_FUSED_QKV", stage: "attnProj", dispatchesPerToken: numLayers, workgroups: gridForQ4Gemv(qDim + 2 * kvDim), wgsl: this.wgslWqkv },
-      { id: "rope_kv", name: this.config.hasQkNorm ? "QK_NORM_ROPE_KV" : "ROPE_KV_WRITE", stage: "attnKv", dispatchesPerToken: numLayers, workgroups: [nHeads + nKvHeads, 1, 1], wgsl: this.wgslQkRope },
-      { id: "gqa", name: "GQA_ATTN_DECODE", stage: "attnKv", dispatchesPerToken: numLayers, workgroups: [nHeads, 1, 1], wgsl: this.wgslGqa },
-      { id: "wo_res", name: "Q4_OUT_RESIDUAL", stage: "attnProj", dispatchesPerToken: numLayers, workgroups: gridForQ4Gemv(dim), wgsl: this.wgslWoRes },
+      mk("rmsnorm", "RMSNORM", "attnProj", numLayers * 2 + 1, [1, 1, 1], this.irRmsNorm),
+      mk("q4_qkv", "Q4_FUSED_QKV", "attnProj", numLayers, gridForQ4Gemv(qDim + 2 * kvDim), this.irWqkv),
     ];
+    if (this.irFullQkNorm) {
+      entries.push(mk("qknorm", "FULL_QK_RMSNORM", "attnKv", numLayers, [2, 1, 1], this.irFullQkNorm));
+    }
+    entries.push(
+      mk("rope_kv", this.irQkRope.optimizedIR.name, "attnKv", numLayers, [nHeads + nKvHeads, 1, 1], this.irQkRope),
+      mk("gqa", "GQA_ATTN_DECODE", "attnKv", numLayers, [nHeads, 1, 1], this.irGqa),
+      mk("wo_res", "Q4_OUT_RESIDUAL", "attnProj", numLayers, gridForQ4Gemv(dim), this.irWoRes),
+    );
     if (numExperts > 0) {
       entries.push(
-        { id: "router", name: `MOE_ROUTER_${numExperts}X${topK}`, stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [Math.ceil(numExperts / 4), 1, 1], wgsl: this.wgslRouterGemv! },
-        { id: "moe_gu", name: "MOE_GATE_UP_SWIGLU", stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [Math.ceil(ffnDim / 4), topK, 1], wgsl: this.wgslMoeGateUpSwiGlu! },
-        { id: "moe_down", name: "MOE_DOWN_SUM_RES", stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [Math.ceil(dim / 4), 1, 1], wgsl: this.wgslMoeDownResQ4_0! },
+        mk("router", `MOE_ROUTER_${numExperts}X${topK}`, "ffnMoe", numLayers, [Math.ceil(numExperts / 4), 1, 1], this.irRouterGemv!),
+        mk("moe_gu", "MOE_GATE_UP_SWIGLU", "ffnMoe", numLayers, [Math.ceil(ffnDim / 8), topK, 1], this.irMoeGateUpSwiGlu!),
+        mk("moe_down", "MOE_DOWN_SUM_RES", "ffnMoe", numLayers, [Math.ceil(dim / 8), 1, 1], this.irMoeDownResQ4_0!),
       );
     } else {
       entries.push(
-        { id: "ffn_gu", name: "Q4_GATE_UP_SWIGLU", stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: gridForQ4Gemv(ffnDim), wgsl: this.wgslGateUpSwiGlu! },
-        { id: "ffn_down", name: "Q4_DOWN_RESIDUAL", stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: gridForQ4Gemv(dim), wgsl: this.wgslDownResQ4_0! },
+        mk("ffn_gu", "Q4_GATE_UP_SWIGLU", "ffnMoe", numLayers, gridForQ4Gemv(ffnDim), this.irGateUpSwiGlu!),
+        mk("ffn_down", "Q4_DOWN_RESIDUAL", "ffnMoe", numLayers, gridForQ4Gemv(dim), this.irDownResQ4_0!),
       );
     }
     entries.push(
-      { id: "lm_head", name: "Q4_LM_HEAD", stage: "lmHead", dispatchesPerToken: 1, workgroups: gridForQ4Gemv(vocabSize), wgsl: this.wgslLmHead },
-      { id: "argmax", name: "GPU_ARGMAX", stage: "lmHead", dispatchesPerToken: 1, workgroups: [1, 1, 1], wgsl: this.wgslArgmax },
+      mk("lm_head", "Q4_LM_HEAD", "lmHead", 1, gridForQ4Gemv(vocabSize), this.irLmHead),
+      mk("argmax", "GPU_ARGMAX", "lmHead", 1, [1, 1, 1], this.irArgmax),
     );
     return entries;
   }
