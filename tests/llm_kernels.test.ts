@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { initWebGPU } from "../src/runtime/device.js";
+import { f16ToF32, f32ToF16 } from "../src/llm/gguf.js";
 import {
   buildArgmaxWGSL,
   buildGqaDecodeWGSL,
@@ -20,8 +21,10 @@ function makeDeterministicQ4(rows: number, inDim: number, isQ4_1: boolean) {
   const numBlocks = inDim / 32;
   const totalBlocks = rows * numBlocks;
   const quants = new Uint32Array(totalBlocks * 4);
-  const scales = new Float32Array(totalBlocks);
-  const mins = isQ4_1 ? new Float32Array(totalBlocks) : null;
+  const scales = new Uint32Array(Math.ceil(totalBlocks / 2));
+  const scalesU16 = new Uint16Array(scales.buffer);
+  const mins = isQ4_1 ? new Uint32Array(Math.ceil(totalBlocks / 2)) : null;
+  const minsU16 = mins ? new Uint16Array(mins.buffer) : null;
   const dense = new Float32Array(rows * inDim);
 
   let seed = 1337;
@@ -33,10 +36,15 @@ function makeDeterministicQ4(rows: number, inDim: number, isQ4_1: boolean) {
   for (let r = 0; r < rows; r++) {
     for (let b = 0; b < numBlocks; b++) {
       const blkIdx = r * numBlocks + b;
-      const d = (nextRand() - 0.5) * 0.25;
-      const m = isQ4_1 ? (nextRand() - 0.5) * 0.1 : -8.0 * d;
-      scales[blkIdx] = d;
-      if (mins) mins[blkIdx] = m;
+      const dBits = f32ToF16((nextRand() - 0.5) * 0.25);
+      const d = f16ToF32(dBits);
+      scalesU16[blkIdx] = dBits;
+      let m = -8.0 * d;
+      if (isQ4_1) {
+        const mBits = f32ToF16((nextRand() - 0.5) * 0.1);
+        m = f16ToF32(mBits);
+        minsU16![blkIdx] = mBits;
+      }
 
       for (let w = 0; w < 4; w++) {
         let word = 0;
@@ -80,7 +88,7 @@ describe("LLM & MoE WebGPU kernels", () => {
 
       const bufs = mB ? [outB, xB, qB, sB, mB] : [outB, xB, qB, sB];
       await ctx.executor.runBatch([
-        { key: wgsl, wgsl, buffers: bufs, workgroups: [Math.ceil(outDim / 4), 1, 1] },
+        { key: wgsl, wgsl, buffers: bufs, workgroups: [Math.ceil(outDim / 8), 1, 1] },
       ]);
       const got = await ctx.bufferPool.readFloat32(outB, outDim);
 
@@ -196,7 +204,7 @@ describe("LLM & MoE WebGPU kernels", () => {
       { key: wGate, wgsl: wGate, buffers: [gOutB, xB, gQB, gSB, idsB], workgroups: [Math.ceil(ffnDim / 4), topK, 1] },
       { key: wGate, wgsl: wGate, buffers: [uOutB, xB, uQB, uSB, idsB], workgroups: [Math.ceil(ffnDim / 4), topK, 1] },
       { key: wSwi, wgsl: wSwi, buffers: [actB, gOutB, uOutB], workgroups: [1, 1, 1] },
-      { key: wDown, wgsl: wDown, buffers: [outB, actB, dQB, dSB, idsB, wtsB], workgroups: [Math.ceil(dim / 4), 1, 1] },
+      { key: wDown, wgsl: wDown, buffers: [outB, actB, dQB, dSB, idsB, wtsB], workgroups: [Math.ceil(dim / 8), 1, 1] },
     ]);
 
     const gotIds = await ctx.bufferPool.readUint32(idsB, topK);

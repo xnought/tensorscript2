@@ -50,5 +50,14 @@ export {
   type LlmModelConfig,
   type LlmTokenTrace,
 } from "./llm/engine.js";
-export { parseGguf, GgmlType, type GgufFile, type GgufTensorInfo } from "./llm/gguf.js";
+export {
+  parseGguf,
+  parseGgufFromSource,
+  createMemoryGgufSource,
+  createUrlGgufSource,
+  GgmlType,
+  type GgufFile,
+  type GgufSource,
+  type GgufTensorInfo,
+} from "./llm/gguf.js";
 export { GgufTokenizer, type ChatMessage } from "./llm/tokenizer.js";

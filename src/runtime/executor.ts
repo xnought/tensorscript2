@@ -23,6 +23,20 @@ export interface ExecutorStats {
   cachedPipelines: number;
 }
 
+export interface PreparedDispatch {
+  readonly pipeline: GPUComputePipeline;
+  readonly bindGroup: GPUBindGroup;
+  readonly wx: number;
+  readonly wy: number;
+  readonly wz: number;
+}
+
+export interface CopyAfterSpec {
+  readonly src: GPUBuffer;
+  readonly dst: GPUBuffer;
+  readonly bytes: number;
+}
+
 export interface BatchResult {
   dispatches: number;
   /** Total GPU execution time in ms across all passes in the batch, if timestamp queries were enabled. */
@@ -115,6 +129,145 @@ export class Executor {
     });
     this.pipelines.set(key, pipeline);
     return pipeline;
+  }
+
+  /**
+   * Pre-compile pipelines and pre-create GPUBindGroups for a static dispatch graph.
+   * Eliminates 100% of per-token JS string keys, Map lookups, and BindGroup creation!
+   */
+  prepareBatch(dispatches: DispatchSpec[]): PreparedDispatch[] {
+    const out: PreparedDispatch[] = new Array(dispatches.length);
+    for (let i = 0; i < dispatches.length; i++) {
+      const spec = dispatches[i]!;
+      const pipeline = this.getOrCreatePipeline(spec.key, spec.wgsl, spec.label);
+      const bindGroup = this.getOrCreateBindGroup(spec.key, pipeline, spec);
+      out[i] = {
+        pipeline,
+        bindGroup,
+        wx: spec.workgroups[0],
+        wy: spec.workgroups[1],
+        wz: spec.workgroups[2],
+      };
+    }
+    return out;
+  }
+
+  /**
+   * Execute a pre-bound static dispatch graph in ONE CommandEncoder & ONE queue.submit(),
+   * optionally fusing a trailing `copyBufferToBuffer` readback into the exact same submission!
+   */
+  async runPreparedBatch(
+    prepared: readonly PreparedDispatch[],
+    profileGpu = false,
+    copyAfter?: CopyAfterSpec,
+  ): Promise<BatchResult> {
+    const n = prepared.length;
+    if (n === 0) return { dispatches: 0, coldFlags: [] };
+
+    const useTimestamps = profileGpu && this.hasTimestampQuery && n * 2 <= 4096;
+    const queryCount = useTimestamps ? n * 2 : 0;
+    let tsEntry:
+      | { querySet: GPUQuerySet; resolveBuf: GPUBuffer; readBuf: GPUBuffer }
+      | undefined;
+
+    if (useTimestamps) {
+      const list = this.tsPool.get(queryCount);
+      if (list && list.length > 0) {
+        tsEntry = list.pop()!;
+      } else {
+        const byteSize = queryCount * 8;
+        tsEntry = {
+          querySet: this.device.createQuerySet({ type: "timestamp", count: queryCount }),
+          resolveBuf: this.device.createBuffer({
+            size: byteSize,
+            usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+          }),
+          readBuf: this.device.createBuffer({
+            size: byteSize,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+          }),
+        };
+      }
+    }
+
+    const encoder = this.device.createCommandEncoder();
+    if (useTimestamps && tsEntry) {
+      for (let i = 0; i < n; i++) {
+        const d = prepared[i]!;
+        const pass = encoder.beginComputePass({
+          timestampWrites: {
+            querySet: tsEntry.querySet,
+            beginningOfPassWriteIndex: i * 2,
+            endOfPassWriteIndex: i * 2 + 1,
+          },
+        });
+        pass.setPipeline(d.pipeline);
+        pass.setBindGroup(0, d.bindGroup);
+        pass.dispatchWorkgroups(d.wx, d.wy, d.wz);
+        pass.end();
+      }
+      encoder.resolveQuerySet(tsEntry.querySet, 0, queryCount, tsEntry.resolveBuf, 0);
+      encoder.copyBufferToBuffer(tsEntry.resolveBuf, 0, tsEntry.readBuf, 0, queryCount * 8);
+    } else {
+      const pass = encoder.beginComputePass();
+      let lastPipe: GPUComputePipeline | null = null;
+      for (let i = 0; i < n; i++) {
+        const d = prepared[i]!;
+        if (d.pipeline !== lastPipe) {
+          pass.setPipeline(d.pipeline);
+          lastPipe = d.pipeline;
+        }
+        pass.setBindGroup(0, d.bindGroup);
+        pass.dispatchWorkgroups(d.wx, d.wy, d.wz);
+      }
+      pass.end();
+    }
+
+    if (copyAfter) {
+      encoder.copyBufferToBuffer(copyAfter.src, 0, copyAfter.dst, 0, copyAfter.bytes);
+    }
+
+    this.device.queue.submit([encoder.finish()]);
+    this.totalDispatches += n;
+    this.totalSubmissions++;
+
+    let gpuTimeMs: number | undefined;
+    let perKernelGpuMs: number[] | undefined;
+    if (useTimestamps && tsEntry) {
+      let ok = false;
+      try {
+        await tsEntry.readBuf.mapAsync(GPUMapMode.READ);
+        const times = new BigInt64Array(tsEntry.readBuf.getMappedRange().slice(0));
+        tsEntry.readBuf.unmap();
+        ok = true;
+        let totalNs = 0n;
+        perKernelGpuMs = new Array(n);
+        for (let i = 0; i < n; i++) {
+          const dt = times[i * 2 + 1]! - times[i * 2]!;
+          totalNs += dt;
+          perKernelGpuMs[i] = Number(dt) / 1e6;
+        }
+        gpuTimeMs = Number(totalNs) / 1e6;
+      } catch {
+        gpuTimeMs = undefined;
+        perKernelGpuMs = undefined;
+      } finally {
+        if (ok) {
+          let list = this.tsPool.get(queryCount);
+          if (!list) {
+            list = [];
+            this.tsPool.set(queryCount, list);
+          }
+          list.push(tsEntry);
+        } else {
+          tsEntry.querySet.destroy();
+          tsEntry.resolveBuf.destroy();
+          tsEntry.readBuf.destroy();
+        }
+      }
+    }
+
+    return { dispatches: n, gpuTimeMs, perKernelGpuMs, coldFlags: [] };
   }
 
   /**

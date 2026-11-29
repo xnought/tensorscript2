@@ -9,26 +9,22 @@
  */
 
 const Q4_DOT_SNIPPET = `
+fn unpackF16At(packed: u32, idx: u32) -> f32 {
+  let pair = unpack2x16float(packed);
+  return select(pair.x, pair.y, (idx & 1u) != 0u);
+}
+
 fn dotQ4Block(q: vec4<u32>, d: f32, m: f32, xBase: u32) -> f32 {
-  var acc: f32 = 0.0;
-  var xSum: f32 = 0.0;
+  let m15 = vec4<u32>(15u);
+  let lo0 = vec4<f32>(q & m15);
+  let lo1 = vec4<f32>((q >> vec4<u32>(8u)) & m15);
+  let lo2 = vec4<f32>((q >> vec4<u32>(16u)) & m15);
+  let lo3 = vec4<f32>((q >> vec4<u32>(24u)) & m15);
 
-  let w0 = q.x;
-  let w1 = q.y;
-  let w2 = q.z;
-  let w3 = q.w;
-
-  // Low nibbles -> weights [0..15]
-  let lo0 = vec4<f32>(f32(w0 & 15u), f32((w0 >> 8u) & 15u), f32((w0 >> 16u) & 15u), f32((w0 >> 24u) & 15u));
-  let lo1 = vec4<f32>(f32(w1 & 15u), f32((w1 >> 8u) & 15u), f32((w1 >> 16u) & 15u), f32((w1 >> 24u) & 15u));
-  let lo2 = vec4<f32>(f32(w2 & 15u), f32((w2 >> 8u) & 15u), f32((w2 >> 16u) & 15u), f32((w2 >> 24u) & 15u));
-  let lo3 = vec4<f32>(f32(w3 & 15u), f32((w3 >> 8u) & 15u), f32((w3 >> 16u) & 15u), f32((w3 >> 24u) & 15u));
-
-  // High nibbles -> weights [16..31]
-  let hi0 = vec4<f32>(f32((w0 >> 4u) & 15u), f32((w0 >> 12u) & 15u), f32((w0 >> 20u) & 15u), f32((w0 >> 28u) & 15u));
-  let hi1 = vec4<f32>(f32((w1 >> 4u) & 15u), f32((w1 >> 12u) & 15u), f32((w1 >> 20u) & 15u), f32((w1 >> 28u) & 15u));
-  let hi2 = vec4<f32>(f32((w2 >> 4u) & 15u), f32((w2 >> 12u) & 15u), f32((w2 >> 20u) & 15u), f32((w2 >> 28u) & 15u));
-  let hi3 = vec4<f32>(f32((w3 >> 4u) & 15u), f32((w3 >> 12u) & 15u), f32((w3 >> 20u) & 15u), f32((w3 >> 28u) & 15u));
+  let hi0 = vec4<f32>((q >> vec4<u32>(4u)) & m15);
+  let hi1 = vec4<f32>((q >> vec4<u32>(12u)) & m15);
+  let hi2 = vec4<f32>((q >> vec4<u32>(20u)) & m15);
+  let hi3 = vec4<f32>((q >> vec4<u32>(28u)) & m15);
 
   let x0 = xVec[xBase + 0u];
   let x1 = xVec[xBase + 1u];
@@ -39,13 +35,132 @@ fn dotQ4Block(q: vec4<u32>, d: f32, m: f32, xBase: u32) -> f32 {
   let x6 = xVec[xBase + 6u];
   let x7 = xVec[xBase + 7u];
 
-  acc += dot(lo0, x0) + dot(lo1, x1) + dot(lo2, x2) + dot(lo3, x3);
-  acc += dot(hi0, x4) + dot(hi1, x5) + dot(hi2, x6) + dot(hi3, x7);
+  let acc =
+    (lo0.x * x0.x + lo1.x * x0.y + lo2.x * x0.z + lo3.x * x0.w) +
+    (lo0.y * x1.x + lo1.y * x1.y + lo2.y * x1.z + lo3.y * x1.w) +
+    (lo0.z * x2.x + lo1.z * x2.y + lo2.z * x2.z + lo3.z * x2.w) +
+    (lo0.w * x3.x + lo1.w * x3.y + lo2.w * x3.z + lo3.w * x3.w) +
+    (hi0.x * x4.x + hi1.x * x4.y + hi2.x * x4.z + hi3.x * x4.w) +
+    (hi0.y * x5.x + hi1.y * x5.y + hi2.y * x5.z + hi3.y * x5.w) +
+    (hi0.z * x6.x + hi1.z * x6.y + hi2.z * x6.z + hi3.z * x6.w) +
+    (hi0.w * x7.x + hi1.w * x7.y + hi2.w * x7.z + hi3.w * x7.w);
 
   let xs = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
-  xSum = xs.x + xs.y + xs.z + xs.w;
+  let xSum = xs.x + xs.y + xs.z + xs.w;
 
   return d * acc + m * xSum;
+}
+
+fn dotQ4Block2(
+  q0: vec4<u32>, d0: f32, m0: f32,
+  q1: vec4<u32>, d1: f32, m1: f32,
+  xBase: u32
+) -> vec2<f32> {
+  let x0 = xVec[xBase + 0u];
+  let x1 = xVec[xBase + 1u];
+  let x2 = xVec[xBase + 2u];
+  let x3 = xVec[xBase + 3u];
+  let x4 = xVec[xBase + 4u];
+  let x5 = xVec[xBase + 5u];
+  let x6 = xVec[xBase + 6u];
+  let x7 = xVec[xBase + 7u];
+  let xs = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+  let xSum = xs.x + xs.y + xs.z + xs.w;
+  let m15 = vec4<u32>(15u);
+
+  let a0 = vec4<f32>(q0 & m15);
+  let a1 = vec4<f32>((q0 >> vec4<u32>(8u)) & m15);
+  let a2 = vec4<f32>((q0 >> vec4<u32>(16u)) & m15);
+  let a3 = vec4<f32>((q0 >> vec4<u32>(24u)) & m15);
+  let a4 = vec4<f32>((q0 >> vec4<u32>(4u)) & m15);
+  let a5 = vec4<f32>((q0 >> vec4<u32>(12u)) & m15);
+  let a6 = vec4<f32>((q0 >> vec4<u32>(20u)) & m15);
+  let a7 = vec4<f32>((q0 >> vec4<u32>(28u)) & m15);
+
+  let acc0 =
+    (a0.x * x0.x + a1.x * x0.y + a2.x * x0.z + a3.x * x0.w) +
+    (a0.y * x1.x + a1.y * x1.y + a2.y * x1.z + a3.y * x1.w) +
+    (a0.z * x2.x + a1.z * x2.y + a2.z * x2.z + a3.z * x2.w) +
+    (a0.w * x3.x + a1.w * x3.y + a2.w * x3.z + a3.w * x3.w) +
+    (a4.x * x4.x + a5.x * x4.y + a6.x * x4.z + a7.x * x4.w) +
+    (a4.y * x5.x + a5.y * x5.y + a6.y * x5.z + a7.y * x5.w) +
+    (a4.z * x6.x + a5.z * x6.y + a6.z * x6.z + a7.z * x6.w) +
+    (a4.w * x7.x + a5.w * x7.y + a6.w * x7.z + a7.w * x7.w);
+
+  let b0 = vec4<f32>(q1 & m15);
+  let b1 = vec4<f32>((q1 >> vec4<u32>(8u)) & m15);
+  let b2 = vec4<f32>((q1 >> vec4<u32>(16u)) & m15);
+  let b3 = vec4<f32>((q1 >> vec4<u32>(24u)) & m15);
+  let b4 = vec4<f32>((q1 >> vec4<u32>(4u)) & m15);
+  let b5 = vec4<f32>((q1 >> vec4<u32>(12u)) & m15);
+  let b6 = vec4<f32>((q1 >> vec4<u32>(20u)) & m15);
+  let b7 = vec4<f32>((q1 >> vec4<u32>(28u)) & m15);
+
+  let acc1 =
+    (b0.x * x0.x + b1.x * x0.y + b2.x * x0.z + b3.x * x0.w) +
+    (b0.y * x1.x + b1.y * x1.y + b2.y * x1.z + b3.y * x1.w) +
+    (b0.z * x2.x + b1.z * x2.y + b2.z * x2.z + b3.z * x2.w) +
+    (b0.w * x3.x + b1.w * x3.y + b2.w * x3.z + b3.w * x3.w) +
+    (b4.x * x4.x + b5.x * x4.y + b6.x * x4.z + b7.x * x4.w) +
+    (b4.y * x5.x + b5.y * x5.y + b6.y * x5.z + b7.y * x5.w) +
+    (b4.z * x6.x + b5.z * x6.y + b6.z * x6.z + b7.z * x6.w) +
+    (b4.w * x7.x + b5.w * x7.y + b6.w * x7.z + b7.w * x7.w);
+
+  return vec2<f32>(d0 * acc0 + m0 * xSum, d1 * acc1 + m1 * xSum);
+}
+
+fn dotQ4BlockPair(qg: vec4<u32>, dg: f32, qu: vec4<u32>, du: f32, xBase: u32) -> vec2<f32> {
+  let x0 = xVec[xBase + 0u];
+  let x1 = xVec[xBase + 1u];
+  let x2 = xVec[xBase + 2u];
+  let x3 = xVec[xBase + 3u];
+  let x4 = xVec[xBase + 4u];
+  let x5 = xVec[xBase + 5u];
+  let x6 = xVec[xBase + 6u];
+  let x7 = xVec[xBase + 7u];
+  let xs = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+  let xSum = xs.x + xs.y + xs.z + xs.w;
+  let m15 = vec4<u32>(15u);
+
+  let glo0 = vec4<f32>(qg & m15);
+  let glo1 = vec4<f32>((qg >> vec4<u32>(8u)) & m15);
+  let glo2 = vec4<f32>((qg >> vec4<u32>(16u)) & m15);
+  let glo3 = vec4<f32>((qg >> vec4<u32>(24u)) & m15);
+  let ghi0 = vec4<f32>((qg >> vec4<u32>(4u)) & m15);
+  let ghi1 = vec4<f32>((qg >> vec4<u32>(12u)) & m15);
+  let ghi2 = vec4<f32>((qg >> vec4<u32>(20u)) & m15);
+  let ghi3 = vec4<f32>((qg >> vec4<u32>(28u)) & m15);
+
+  let accG =
+    (glo0.x * x0.x + glo1.x * x0.y + glo2.x * x0.z + glo3.x * x0.w) +
+    (glo0.y * x1.x + glo1.y * x1.y + glo2.y * x1.z + glo3.y * x1.w) +
+    (glo0.z * x2.x + glo1.z * x2.y + glo2.z * x2.z + glo3.z * x2.w) +
+    (glo0.w * x3.x + glo1.w * x3.y + glo2.w * x3.z + glo3.w * x3.w) +
+    (ghi0.x * x4.x + ghi1.x * x4.y + ghi2.x * x4.z + ghi3.x * x4.w) +
+    (ghi0.y * x5.x + ghi1.y * x5.y + ghi2.y * x5.z + ghi3.y * x5.w) +
+    (ghi0.z * x6.x + ghi1.z * x6.y + ghi2.z * x6.z + ghi3.z * x6.w) +
+    (ghi0.w * x7.x + ghi1.w * x7.y + ghi2.w * x7.z + ghi3.w * x7.w);
+
+  let ulo0 = vec4<f32>(qu & m15);
+  let ulo1 = vec4<f32>((qu >> vec4<u32>(8u)) & m15);
+  let ulo2 = vec4<f32>((qu >> vec4<u32>(16u)) & m15);
+  let ulo3 = vec4<f32>((qu >> vec4<u32>(24u)) & m15);
+  let uhi0 = vec4<f32>((qu >> vec4<u32>(4u)) & m15);
+  let uhi1 = vec4<f32>((qu >> vec4<u32>(12u)) & m15);
+  let uhi2 = vec4<f32>((qu >> vec4<u32>(20u)) & m15);
+  let uhi3 = vec4<f32>((qu >> vec4<u32>(28u)) & m15);
+
+  let accU =
+    (ulo0.x * x0.x + ulo1.x * x0.y + ulo2.x * x0.z + ulo3.x * x0.w) +
+    (ulo0.y * x1.x + ulo1.y * x1.y + ulo2.y * x1.z + ulo3.y * x1.w) +
+    (ulo0.z * x2.x + ulo1.z * x2.y + ulo2.z * x2.z + ulo3.z * x2.w) +
+    (ulo0.w * x3.x + ulo1.w * x3.y + ulo2.w * x3.z + ulo3.w * x3.w) +
+    (uhi0.x * x4.x + uhi1.x * x4.y + uhi2.x * x4.z + uhi3.x * x4.w) +
+    (uhi0.y * x5.x + uhi1.y * x5.y + uhi2.y * x5.z + uhi3.y * x5.w) +
+    (uhi0.z * x6.x + uhi1.z * x6.y + uhi2.z * x6.z + uhi3.z * x6.w) +
+    (uhi0.w * x7.x + uhi1.w * x7.y + uhi2.w * x7.z + uhi3.w * x7.w);
+
+  return vec2<f32>(dg * (accG - 8.0 * xSum), du * (accU - 8.0 * xSum));
 }`;
 
 /**
@@ -64,60 +179,82 @@ export function buildQ4GemvWGSL(
 ): string {
   const numBlocks = inDim / 32;
   const minBinding = isQ4_1
-    ? `@group(0) @binding(4) var<storage, read> mins: array<f32>;`
+    ? `@group(0) @binding(4) var<storage, read> mins: array<u32>;`
     : ``;
-  const minExpr = isQ4_1 ? `mins[blkIdx]` : `(-8.0 * d)`;
-  const writeExpr =
+  const minExpr0 = isQ4_1 ? `unpackF16At(mins[blk0 >> 1u], blk0)` : `(-8.0 * d0)`;
+  const minExpr1 = isQ4_1 ? `unpackF16At(mins[blk1 >> 1u], blk1)` : `(-8.0 * d1)`;
+  const writeExpr0 =
     addResidualScale !== 0.0
-      ? `outY[row] += (smem[rowBase] + smem[rowBase + 1u]) * ${addResidualScale};`
+      ? `outY[row0] += (smem0[rowBase] + smem0[rowBase + 1u]) * ${addResidualScale};`
       : outScale === 1.0
-        ? `outY[row] = smem[rowBase] + smem[rowBase + 1u];`
-        : `outY[row] = (smem[rowBase] + smem[rowBase + 1u]) * ${outScale};`;
+        ? `outY[row0] = smem0[rowBase] + smem0[rowBase + 1u];`
+        : `outY[row0] = (smem0[rowBase] + smem0[rowBase + 1u]) * ${outScale};`;
+  const writeExpr1 =
+    addResidualScale !== 0.0
+      ? `outY[row1] += (smem1[rowBase] + smem1[rowBase + 1u]) * ${addResidualScale};`
+      : outScale === 1.0
+        ? `outY[row1] = smem1[rowBase] + smem1[rowBase + 1u];`
+        : `outY[row1] = (smem1[rowBase] + smem1[rowBase + 1u]) * ${outScale};`;
 
   return `
 @group(0) @binding(0) var<storage, read_write> outY: array<f32>;
 @group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> quants: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> scales: array<f32>;
+@group(0) @binding(3) var<storage, read> scales: array<u32>;
 ${minBinding}
 
-var<workgroup> smem: array<f32, 128>;
+var<workgroup> smem0: array<f32, 64>;
+var<workgroup> smem1: array<f32, 64>;
 ${Q4_DOT_SNIPPET}
 
-@compute @workgroup_size(32, 4)
+@compute @workgroup_size(16, 4)
 fn main(
   @builtin(workgroup_id) wg_id: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   let wgFlat: u32 = wg_id.y * 4096u + wg_id.x;
-  let row: u32 = wgFlat * 4u + lid.y;
+  let row0: u32 = wgFlat * 8u + lid.y * 2u;
+  let row1: u32 = row0 + 1u;
   let lane: u32 = lid.x;
 
-  var sum: f32 = 0.0;
-  if (row < ${outDim}u) {
-    let rowBlkBase: u32 = row * ${numBlocks}u;
-    for (var b: u32 = lane; b < ${numBlocks}u; b += 32u) {
-      let blkIdx: u32 = rowBlkBase + b;
-      let d: f32 = scales[blkIdx];
-      sum += dotQ4Block(quants[blkIdx], d, ${minExpr}, b * 8u);
+  var sum0: f32 = 0.0;
+  var sum1: f32 = 0.0;
+  if (row1 < ${outDim}u) {
+    let base0: u32 = row0 * ${numBlocks}u;
+    let base1: u32 = row1 * ${numBlocks}u;
+    for (var b: u32 = lane; b < ${numBlocks}u; b += 16u) {
+      let blk0: u32 = base0 + b;
+      let blk1: u32 = base1 + b;
+      let d0: f32 = unpackF16At(scales[blk0 >> 1u], blk0);
+      let d1: f32 = unpackF16At(scales[blk1 >> 1u], blk1);
+      let pair = dotQ4Block2(quants[blk0], d0, ${minExpr0}, quants[blk1], d1, ${minExpr1}, b * 8u);
+      sum0 += pair.x;
+      sum1 += pair.y;
+    }
+  } else if (row0 < ${outDim}u) {
+    let base0: u32 = row0 * ${numBlocks}u;
+    for (var b: u32 = lane; b < ${numBlocks}u; b += 16u) {
+      let blk0: u32 = base0 + b;
+      let d0: f32 = unpackF16At(scales[blk0 >> 1u], blk0);
+      sum0 += dotQ4Block(quants[blk0], d0, ${minExpr0}, b * 8u);
     }
   }
 
-  let sIdx: u32 = lid.y * 32u + lane;
-  smem[sIdx] = sum;
+  let sIdx: u32 = lid.y * 16u + lane;
+  smem0[sIdx] = sum0;
+  smem1[sIdx] = sum1;
   workgroupBarrier();
 
-  if (lane < 16u) { smem[sIdx] += smem[sIdx + 16u]; }
+  if (lane < 8u) { smem0[sIdx] += smem0[sIdx + 8u]; smem1[sIdx] += smem1[sIdx + 8u]; }
   workgroupBarrier();
-  if (lane < 8u) { smem[sIdx] += smem[sIdx + 8u]; }
+  if (lane < 4u) { smem0[sIdx] += smem0[sIdx + 4u]; smem1[sIdx] += smem1[sIdx + 4u]; }
   workgroupBarrier();
-  if (lane < 4u) { smem[sIdx] += smem[sIdx + 4u]; }
+  if (lane < 2u) { smem0[sIdx] += smem0[sIdx + 2u]; smem1[sIdx] += smem1[sIdx + 2u]; }
   workgroupBarrier();
-  if (lane < 2u) { smem[sIdx] += smem[sIdx + 2u]; }
-  workgroupBarrier();
-  if (lane == 0u && row < ${outDim}u) {
-    let rowBase: u32 = lid.y * 32u;
-    ${writeExpr}
+  if (lane == 0u) {
+    let rowBase: u32 = lid.y * 16u;
+    if (row0 < ${outDim}u) { ${writeExpr0} }
+    if (row1 < ${outDim}u) { ${writeExpr1} }
   }
 }`;
 }
@@ -133,9 +270,9 @@ export function buildQ4GateUpSwiGluWGSL(inDim: number, outDim: number): string {
 @group(0) @binding(0) var<storage, read_write> outY: array<f32>;
 @group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> gQuants: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> gScales: array<f32>;
+@group(0) @binding(3) var<storage, read> gScales: array<u32>;
 @group(0) @binding(4) var<storage, read> uQuants: array<vec4<u32>>;
-@group(0) @binding(5) var<storage, read> uScales: array<f32>;
+@group(0) @binding(5) var<storage, read> uScales: array<u32>;
 
 var<workgroup> smemG: array<f32, 128>;
 var<workgroup> smemU: array<f32, 128>;
@@ -156,8 +293,8 @@ fn main(
     let rowBlkBase: u32 = row * ${numBlocks}u;
     for (var b: u32 = lane; b < ${numBlocks}u; b += 32u) {
       let blkIdx: u32 = rowBlkBase + b;
-      let dg: f32 = gScales[blkIdx];
-      let du: f32 = uScales[blkIdx];
+      let dg: f32 = unpackF16At(gScales[blkIdx >> 1u], blkIdx);
+      let du: f32 = unpackF16At(uScales[blkIdx >> 1u], blkIdx);
       let xb: u32 = b * 8u;
       sumG += dotQ4Block(gQuants[blkIdx], dg, -8.0 * dg, xb);
       sumU += dotQ4Block(uQuants[blkIdx], du, -8.0 * du, xb);
@@ -181,7 +318,8 @@ fn main(
     let rowBase: u32 = lid.y * 32u;
     let g: f32 = smemG[rowBase] + smemG[rowBase + 1u];
     let u: f32 = smemU[rowBase] + smemU[rowBase + 1u];
-    outY[row] = (g / (1.0 + exp(-g))) * u;
+    let silu: f32 = select(0.0, g / (1.0 + exp(-max(g, -40.0))), g > -40.0);
+    outY[row] = silu * u;
   }
 }`;
 }
@@ -198,21 +336,21 @@ export function buildQ4MoeGateUpSwiGluWGSL(inDim: number, outDim: number): strin
 @group(0) @binding(0) var<storage, read_write> outY: array<f32>;
 @group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> gQuants: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> gScales: array<f32>;
+@group(0) @binding(3) var<storage, read> gScales: array<u32>;
 @group(0) @binding(4) var<storage, read> uQuants: array<vec4<u32>>;
-@group(0) @binding(5) var<storage, read> uScales: array<f32>;
+@group(0) @binding(5) var<storage, read> uScales: array<u32>;
 @group(0) @binding(6) var<storage, read> expertIds: array<u32>;
 
-var<workgroup> smemG: array<f32, 128>;
-var<workgroup> smemU: array<f32, 128>;
+var<workgroup> smemG: array<f32, 64>;
+var<workgroup> smemU: array<f32, 64>;
 ${Q4_DOT_SNIPPET}
 
-@compute @workgroup_size(32, 4)
+@compute @workgroup_size(8, 8)
 fn main(
   @builtin(workgroup_id) wg_id: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  let row: u32 = wg_id.x * 4u + lid.y;
+  let row: u32 = wg_id.x * 8u + lid.y;
   let eSlot: u32 = wg_id.y;
   let lane: u32 = lid.x;
 
@@ -221,34 +359,31 @@ fn main(
   if (row < ${outDim}u) {
     let eId: u32 = expertIds[eSlot];
     let rowBlkBase: u32 = eId * ${blocksPerExpert}u + row * ${numBlocks}u;
-    for (var b: u32 = lane; b < ${numBlocks}u; b += 32u) {
+    for (var b: u32 = lane; b < ${numBlocks}u; b += 8u) {
       let blkIdx: u32 = rowBlkBase + b;
-      let dg: f32 = gScales[blkIdx];
-      let du: f32 = uScales[blkIdx];
-      let xb: u32 = b * 8u;
-      sumG += dotQ4Block(gQuants[blkIdx], dg, -8.0 * dg, xb);
-      sumU += dotQ4Block(uQuants[blkIdx], du, -8.0 * du, xb);
+      let dg: f32 = unpackF16At(gScales[blkIdx >> 1u], blkIdx);
+      let du: f32 = unpackF16At(uScales[blkIdx >> 1u], blkIdx);
+      let pair = dotQ4BlockPair(gQuants[blkIdx], dg, uQuants[blkIdx], du, b * 8u);
+      sumG += pair.x;
+      sumU += pair.y;
     }
   }
 
-  let sIdx: u32 = lid.y * 32u + lane;
+  let sIdx: u32 = lid.y * 8u + lane;
   smemG[sIdx] = sumG;
   smemU[sIdx] = sumU;
   workgroupBarrier();
 
-  if (lane < 16u) { smemG[sIdx] += smemG[sIdx + 16u]; smemU[sIdx] += smemU[sIdx + 16u]; }
-  workgroupBarrier();
-  if (lane < 8u) { smemG[sIdx] += smemG[sIdx + 8u]; smemU[sIdx] += smemU[sIdx + 8u]; }
-  workgroupBarrier();
   if (lane < 4u) { smemG[sIdx] += smemG[sIdx + 4u]; smemU[sIdx] += smemU[sIdx + 4u]; }
   workgroupBarrier();
   if (lane < 2u) { smemG[sIdx] += smemG[sIdx + 2u]; smemU[sIdx] += smemU[sIdx + 2u]; }
   workgroupBarrier();
   if (lane == 0u && row < ${outDim}u) {
-    let rowBase: u32 = lid.y * 32u;
+    let rowBase: u32 = lid.y * 8u;
     let g: f32 = smemG[rowBase] + smemG[rowBase + 1u];
     let u: f32 = smemU[rowBase] + smemU[rowBase + 1u];
-    outY[eSlot * ${outDim}u + row] = (g / (1.0 + exp(-g))) * u;
+    let silu: f32 = select(0.0, g / (1.0 + exp(-max(g, -40.0))), g > -40.0);
+    outY[eSlot * ${outDim}u + row] = silu * u;
   }
 }`;
 }
@@ -264,15 +399,15 @@ export function buildQ4MoeGateUpWGSL(
   const numBlocks = inDim / 32;
   const blocksPerExpert = outDim * numBlocks;
   const minBinding = isQ4_1
-    ? `@group(0) @binding(5) var<storage, read> mins: array<f32>;`
+    ? `@group(0) @binding(5) var<storage, read> mins: array<u32>;`
     : ``;
-  const minExpr = isQ4_1 ? `mins[blkIdx]` : `(-8.0 * d)`;
+  const minExpr = isQ4_1 ? `unpackF16At(mins[blkIdx >> 1u], blkIdx)` : `(-8.0 * d)`;
 
   return `
 @group(0) @binding(0) var<storage, read_write> outY: array<f32>;
 @group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> quants: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> scales: array<f32>;
+@group(0) @binding(3) var<storage, read> scales: array<u32>;
 @group(0) @binding(4) var<storage, read> expertIds: array<u32>;
 ${minBinding}
 
@@ -294,7 +429,7 @@ fn main(
     let rowBlkBase: u32 = eId * ${blocksPerExpert}u + row * ${numBlocks}u;
     for (var b: u32 = lane; b < ${numBlocks}u; b += 32u) {
       let blkIdx: u32 = rowBlkBase + b;
-      let d: f32 = scales[blkIdx];
+      let d: f32 = unpackF16At(scales[blkIdx >> 1u], blkIdx);
       sum += dotQ4Block(quants[blkIdx], d, ${minExpr}, b * 8u);
     }
   }
@@ -331,76 +466,119 @@ export function buildQ4MoeDownWGSL(
   addResidualScale = 0.0,
 ): string {
   const numBlocks = inDim / 32;
-  const totalBlks = topK * numBlocks;
   const blocksPerExpert = outDim * numBlocks;
   const xVecStride = inDim / 4;
   const minBinding = isQ4_1
-    ? `@group(0) @binding(6) var<storage, read> mins: array<f32>;`
+    ? `@group(0) @binding(6) var<storage, read> mins: array<u32>;`
     : ``;
-  const minExpr = isQ4_1 ? `mins[blkIdx]` : `(-8.0 * d)`;
-  const writeExpr =
+  const minExpr0 = isQ4_1 ? `unpackF16At(mins[blk0 >> 1u], blk0)` : `(-8.0 * d0)`;
+  const minExpr1 = isQ4_1 ? `unpackF16At(mins[blk1 >> 1u], blk1)` : `(-8.0 * d1)`;
+  const writeExpr0 =
     addResidualScale !== 0.0
-      ? `outY[row] += (smem[rowBase] + smem[rowBase + 1u]) * ${addResidualScale};`
-      : `outY[row] = smem[rowBase] + smem[rowBase + 1u];`;
+      ? `outY[row0] += (smem0[rowBase] + smem0[rowBase + 1u]) * ${addResidualScale};`
+      : `outY[row0] = smem0[rowBase] + smem0[rowBase + 1u];`;
+  const writeExpr1 =
+    addResidualScale !== 0.0
+      ? `outY[row1] += (smem1[rowBase] + smem1[rowBase + 1u]) * ${addResidualScale};`
+      : `outY[row1] = smem1[rowBase] + smem1[rowBase + 1u];`;
 
   return `
 @group(0) @binding(0) var<storage, read_write> outY: array<f32>;
 @group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> quants: array<vec4<u32>>;
-@group(0) @binding(3) var<storage, read> scales: array<f32>;
+@group(0) @binding(3) var<storage, read> scales: array<u32>;
 @group(0) @binding(4) var<storage, read> expertIds: array<u32>;
 @group(0) @binding(5) var<storage, read> expertWeights: array<f32>;
 ${minBinding}
 
-var<workgroup> smem: array<f32, 128>;
+var<workgroup> smem0: array<f32, 64>;
+var<workgroup> smem1: array<f32, 64>;
+var<workgroup> eIdsSmem: array<u32, ${topK}>;
+var<workgroup> eWtsSmem: array<f32, ${topK}>;
 ${Q4_DOT_SNIPPET}
 
-@compute @workgroup_size(32, 4)
+@compute @workgroup_size(16, 4)
 fn main(
   @builtin(workgroup_id) wg_id: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  let row: u32 = wg_id.x * 4u + lid.y;
+  let flatTid: u32 = lid.y * 16u + lid.x;
+  if (flatTid < ${topK}u) {
+    eIdsSmem[flatTid] = expertIds[flatTid];
+    eWtsSmem[flatTid] = expertWeights[flatTid];
+  }
+  workgroupBarrier();
+
+  let row0: u32 = wg_id.x * 8u + lid.y * 2u;
+  let row1: u32 = row0 + 1u;
   let lane: u32 = lid.x;
 
-  var sum: f32 = 0.0;
-  if (row < ${outDim}u) {
-    for (var flatB: u32 = lane; flatB < ${totalBlks}u; flatB += 32u) {
-      let eSlot: u32 = flatB / ${numBlocks}u;
-      let b: u32 = flatB - eSlot * ${numBlocks}u;
-      let eId: u32 = expertIds[eSlot];
-      let eW: f32 = expertWeights[eSlot];
-      let blkIdx: u32 = eId * ${blocksPerExpert}u + row * ${numBlocks}u + b;
-      let d: f32 = scales[blkIdx];
-      sum += eW * dotQ4Block(quants[blkIdx], d, ${minExpr}, eSlot * ${xVecStride}u + b * 8u);
+  var sum0: f32 = 0.0;
+  var sum1: f32 = 0.0;
+  if (row1 < ${outDim}u) {
+    for (var eSlot: u32 = 0u; eSlot < ${topK}u; eSlot++) {
+      let eId: u32 = eIdsSmem[eSlot];
+      let eW: f32 = eWtsSmem[eSlot];
+      let eBase: u32 = eId * ${blocksPerExpert}u;
+      let base0: u32 = eBase + row0 * ${numBlocks}u;
+      let base1: u32 = eBase + row1 * ${numBlocks}u;
+      let xSlotBase: u32 = eSlot * ${xVecStride}u;
+      var eSum0: f32 = 0.0;
+      var eSum1: f32 = 0.0;
+      for (var b: u32 = lane; b < ${numBlocks}u; b += 16u) {
+        let blk0: u32 = base0 + b;
+        let blk1: u32 = base1 + b;
+        let d0: f32 = unpackF16At(scales[blk0 >> 1u], blk0);
+        let d1: f32 = unpackF16At(scales[blk1 >> 1u], blk1);
+        let pair = dotQ4Block2(quants[blk0], d0, ${minExpr0}, quants[blk1], d1, ${minExpr1}, xSlotBase + b * 8u);
+        eSum0 += pair.x;
+        eSum1 += pair.y;
+      }
+      sum0 += eW * eSum0;
+      sum1 += eW * eSum1;
+    }
+  } else if (row0 < ${outDim}u) {
+    for (var eSlot: u32 = 0u; eSlot < ${topK}u; eSlot++) {
+      let eId: u32 = eIdsSmem[eSlot];
+      let eW: f32 = eWtsSmem[eSlot];
+      let base0: u32 = eId * ${blocksPerExpert}u + row0 * ${numBlocks}u;
+      let xSlotBase: u32 = eSlot * ${xVecStride}u;
+      var eSum0: f32 = 0.0;
+      for (var b: u32 = lane; b < ${numBlocks}u; b += 16u) {
+        let blk0: u32 = base0 + b;
+        let d0: f32 = unpackF16At(scales[blk0 >> 1u], blk0);
+        eSum0 += dotQ4Block(quants[blk0], d0, ${minExpr0}, xSlotBase + b * 8u);
+      }
+      sum0 += eW * eSum0;
     }
   }
 
-  let sIdx: u32 = lid.y * 32u + lane;
-  smem[sIdx] = sum;
+  let sIdx: u32 = lid.y * 16u + lane;
+  smem0[sIdx] = sum0;
+  smem1[sIdx] = sum1;
   workgroupBarrier();
 
-  if (lane < 16u) { smem[sIdx] += smem[sIdx + 16u]; }
+  if (lane < 8u) { smem0[sIdx] += smem0[sIdx + 8u]; smem1[sIdx] += smem1[sIdx + 8u]; }
   workgroupBarrier();
-  if (lane < 8u) { smem[sIdx] += smem[sIdx + 8u]; }
+  if (lane < 4u) { smem0[sIdx] += smem0[sIdx + 4u]; smem1[sIdx] += smem1[sIdx + 4u]; }
   workgroupBarrier();
-  if (lane < 4u) { smem[sIdx] += smem[sIdx + 4u]; }
+  if (lane < 2u) { smem0[sIdx] += smem0[sIdx + 2u]; smem1[sIdx] += smem1[sIdx + 2u]; }
   workgroupBarrier();
-  if (lane < 2u) { smem[sIdx] += smem[sIdx + 2u]; }
-  workgroupBarrier();
-  if (lane == 0u && row < ${outDim}u) {
-    let rowBase: u32 = lid.y * 32u;
-    ${writeExpr}
+  if (lane == 0u) {
+    let rowBase: u32 = lid.y * 16u;
+    if (row0 < ${outDim}u) { ${writeExpr0} }
+    if (row1 < ${outDim}u) { ${writeExpr1} }
   }
 }`;
 }
 
-/** Single-workgroup RMSNorm: out[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]. */
+/** Single-workgroup vectorized vec4<f32> RMSNorm: out[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]. */
 export function buildRmsNormWGSL(dim: number, eps: number): string {
+  const dim4 = dim / 4;
   return `
-@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
-@group(0) @binding(1) var<storage, read> xIn: array<f32>;
-@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> xIn: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<f32>>;
 
 var<workgroup> smem: array<f32, 256>;
 
@@ -408,9 +586,9 @@ var<workgroup> smem: array<f32, 256>;
 fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
   let tid: u32 = lid.x;
   var ss: f32 = 0.0;
-  for (var i: u32 = tid; i < ${dim}u; i += 256u) {
-    let v: f32 = xIn[i];
-    ss += v * v;
+  for (var i: u32 = tid; i < ${dim4}u; i += 256u) {
+    let v = xIn[i];
+    ss += dot(v, v);
   }
   smem[tid] = ss;
   workgroupBarrier();
@@ -419,17 +597,17 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     workgroupBarrier();
   }
   let invRms: f32 = inverseSqrt(smem[0] / ${dim}.0 + ${eps});
-  for (var i: u32 = tid; i < ${dim}u; i += 256u) {
+  for (var i: u32 = tid; i < ${dim4}u; i += 256u) {
     outY[i] = xIn[i] * invRms * weight[i];
   }
 }`;
 }
 
 /**
- * Fused optional per-head QK-RMSNorm + NeoX split-half RoPE + KV-cache write!
+ * Fused optional per-head QK-RMSNorm + RoPE + KV-cache write!
+ * Reads packed `qkvBuf` layout: [Q (nHeads*headDim) | K (nKvHeads*headDim) | V (nKvHeads*headDim)]
+ * (also supports separate qBuf/kBuf/vBuf via `packedQkv = false` for unit tests).
  * Dispatch: [nHeads + nKvHeads, 1, 1] with @workgroup_size(headDim)
- * - wg_id.x in [0 .. nHeads-1]: transforms Q[h] in-place
- * - wg_id.x in [nHeads .. nHeads+nKvHeads-1]: transforms K[kvh] and writes K & V into KV cache at posBuf[0]
  */
 export function buildQkRopeKvWriteWGSL(
   nHeads: number,
@@ -440,10 +618,17 @@ export function buildQkRopeKvWriteWGSL(
   eps: number,
   hasQkNorm: boolean,
   useNeoXRope: boolean,
+  packedQkv = false,
 ): string {
   const half = headDim / 2;
+  const qDim = nHeads * headDim;
+  const kvDim = nKvHeads * headDim;
+
   const normBindings = hasQkNorm
-    ? `@group(0) @binding(6) var<storage, read> qNormW: array<f32>;
+    ? packedQkv
+      ? `@group(0) @binding(4) var<storage, read> qNormW: array<f32>;
+@group(0) @binding(5) var<storage, read> kNormW: array<f32>;`
+      : `@group(0) @binding(6) var<storage, read> qNormW: array<f32>;
 @group(0) @binding(7) var<storage, read> kNormW: array<f32>;`
     : ``;
 
@@ -486,6 +671,41 @@ export function buildQkRopeKvWriteWGSL(
   let x1: f32 = smem[pairIdx * 2u + 1u];
   let rotVal: f32 = select(x0 * s + x1 * c, x0 * c - x1 * s, isEven);`;
 
+  if (packedQkv) {
+    return `
+@group(0) @binding(0) var<storage, read_write> qkvBuf: array<f32>;
+@group(0) @binding(1) var<storage, read_write> kCache: array<f32>;
+@group(0) @binding(2) var<storage, read_write> vCache: array<f32>;
+@group(0) @binding(3) var<storage, read> posBuf: array<u32>;
+${normBindings}
+
+var<workgroup> smem: array<f32, ${headDim}>;
+
+@compute @workgroup_size(${headDim})
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let headIdx: u32 = wg_id.x;
+  let d: u32 = lid.x;
+  let isQ: bool = headIdx < ${nHeads}u;
+  let pos: u32 = posBuf[0];
+
+  var v: f32 = qkvBuf[headIdx * ${headDim}u + d];
+  ${qNormBlock}
+  ${ropeBlock}
+
+  if (isQ) {
+    qkvBuf[headIdx * ${headDim}u + d] = rotVal;
+  } else {
+    let kvH: u32 = headIdx - ${nHeads}u;
+    let cacheOff: u32 = (kvH * ${maxSeq}u + pos) * ${headDim}u + d;
+    kCache[cacheOff] = rotVal;
+    vCache[cacheOff] = qkvBuf[${qDim + kvDim}u + kvH * ${headDim}u + d];
+  }
+}`;
+  }
+
   return `
 @group(0) @binding(0) var<storage, read_write> qBuf: array<f32>;
 @group(0) @binding(1) var<storage, read> kBuf: array<f32>;
@@ -523,9 +743,9 @@ fn main(
 }
 
 /**
- * Fused M=1 Grouped-Query Attention (GQA) decode over static KV-cache.
+ * Vectorized `vec4<f32>` M=1 Grouped-Query Attention (GQA) decode over static KV-cache.
+ * Caches Q head in workgroup shared memory once and uses vec4<f32> dot products + vec4 V accumulation!
  * Dispatch: [nHeads, 1, 1], @workgroup_size(64)
- * Uses 2-pass online-safe softmax in shared memory (supports up to maxSeq=2048).
  */
 export function buildGqaDecodeWGSL(
   nHeads: number,
@@ -535,13 +755,15 @@ export function buildGqaDecodeWGSL(
   attnScale: number,
 ): string {
   const groupSize = nHeads / nKvHeads;
+  const headDim4 = headDim / 4;
   return `
-@group(0) @binding(0) var<storage, read_write> outAttn: array<f32>;
-@group(0) @binding(1) var<storage, read> qBuf: array<f32>;
-@group(0) @binding(2) var<storage, read> kCache: array<f32>;
-@group(0) @binding(3) var<storage, read> vCache: array<f32>;
+@group(0) @binding(0) var<storage, read_write> outAttn: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kCache: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vCache: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> posBuf: array<u32>;
 
+var<workgroup> qSmem: array<vec4<f32>, ${headDim4}>;
 var<workgroup> scores: array<f32, ${maxSeq}>;
 var<workgroup> smem: array<f32, 64>;
 
@@ -554,16 +776,22 @@ fn main(
   let kvH: u32 = h / ${groupSize}u;
   let tid: u32 = lid.x;
   let seqLen: u32 = posBuf[0] + 1u;
-  let qBase: u32 = h * ${headDim}u;
-  let kvBase: u32 = kvH * ${maxSeq}u * ${headDim}u;
+  let qBase4: u32 = h * ${headDim4}u;
+  let kvBase4: u32 = kvH * ${maxSeq}u * ${headDim4}u;
 
-  // 1. Compute Q @ K^T * attnScale and track local max
+  // 0. Cache Q head in shared memory once (zero repeated global Q loads!)
+  if (tid < ${headDim4}u) {
+    qSmem[tid] = qBuf[qBase4 + tid];
+  }
+  workgroupBarrier();
+
+  // 1. Vectorized vec4<f32> Q @ K^T * attnScale + local max
   var localMax: f32 = -1e30;
   for (var t: u32 = tid; t < seqLen; t += 64u) {
-    let kOff: u32 = kvBase + t * ${headDim}u;
+    let kOff4: u32 = kvBase4 + t * ${headDim4}u;
     var dotVal: f32 = 0.0;
-    for (var d: u32 = 0u; d < ${headDim}u; d++) {
-      dotVal += qBuf[qBase + d] * kCache[kOff + d];
+    for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+      dotVal += dot(qSmem[d], kCache[kOff4 + d]);
     }
     let sc: f32 = dotVal * ${attnScale};
     scores[t] = sc;
@@ -592,27 +820,143 @@ fn main(
   }
   let invSum: f32 = 1.0 / smem[0];
 
-  // 3. Weighted V sum (each thread handles d = tid, tid+64...)
-  for (var d: u32 = tid; d < ${headDim}u; d += 64u) {
-    var acc: f32 = 0.0;
+  // 3. Vectorized vec4<f32> weighted V sum
+  if (tid < ${headDim4}u) {
+    var acc: vec4<f32> = vec4<f32>(0.0);
     for (var t: u32 = 0u; t < seqLen; t++) {
-      acc += (scores[t] * invSum) * vCache[kvBase + t * ${headDim}u + d];
+      acc += (scores[t] * invSum) * vCache[kvBase4 + t * ${headDim4}u + tid];
     }
-    outAttn[qBase + d] = acc;
+    outAttn[qBase4 + tid] = acc;
   }
 }`;
 }
 
 /**
- * GPU MoE Router + Top-K Selection + Softmax Renormalization (zero CPU sync!).
- * Computes logits[e] = W_router[e, :] @ x[:], picks topK experts, renormalizes softmax weights.
- * Dispatch: [1, 1, 1], @workgroup_size(32)
+ * Coalesced multi-workgroup F32 GEMV for MoE Router logits:
+ *   logits[e] = routerW[e, :] @ xIn[:]
+ * Uses vec4<f32> coalesced loads across 32 lanes per expert (4 experts/WG) to saturate GPU cores!
+ * Dispatch: [ceil(numExperts / 4), 1, 1], @workgroup_size(32, 4)
+ */
+export function buildMoeRouterGemvWGSL(dim: number, numExperts: number): string {
+  const dim4 = dim / 4;
+  return `
+@group(0) @binding(0) var<storage, read_write> outLogits: array<f32>;
+@group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> routerW: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 128>;
+
+@compute @workgroup_size(32, 4)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let e: u32 = wg_id.x * 4u + lid.y;
+  let lane: u32 = lid.x;
+  var acc: f32 = 0.0;
+  if (e < ${numExperts}u) {
+    let base: u32 = e * ${dim4}u;
+    for (var i: u32 = lane; i < ${dim4}u; i += 32u) {
+      acc += dot(routerW[base + i], xVec[i]);
+    }
+  }
+  let sIdx: u32 = lid.y * 32u + lane;
+  smem[sIdx] = acc;
+  workgroupBarrier();
+  if (lane < 16u) { smem[sIdx] += smem[sIdx + 16u]; }
+  workgroupBarrier();
+  if (lane < 8u) { smem[sIdx] += smem[sIdx + 8u]; }
+  workgroupBarrier();
+  if (lane < 4u) { smem[sIdx] += smem[sIdx + 4u]; }
+  workgroupBarrier();
+  if (lane < 2u) { smem[sIdx] += smem[sIdx + 2u]; }
+  workgroupBarrier();
+  if (lane == 0u && e < ${numExperts}u) {
+    let rowBase: u32 = lid.y * 32u;
+    outLogits[e] = smem[rowBase] + smem[rowBase + 1u];
+  }
+}`;
+}
+
+/**
+ * Parallel 1-workgroup Softmax + Parallel Top-K + Renormalize over routerLogits[numExperts].
+ * Uses parallel tree argmax (log2(numExperts) steps per k) instead of serial scan!
+ * Dispatch: [1, 1, 1], @workgroup_size(wgSize)
+ */
+export function buildMoeTopKSoftmaxWGSL(numExperts: number, topK: number): string {
+  const wgSize = Math.min(256, Math.max(32, numExperts));
+  return `
+@group(0) @binding(0) var<storage, read_write> outIds: array<u32>;
+@group(0) @binding(1) var<storage, read_write> outWeights: array<f32>;
+@group(0) @binding(2) var<storage, read> inLogits: array<f32>;
+
+var<workgroup> probs: array<f32, ${wgSize}>;
+var<workgroup> redV: array<f32, ${wgSize}>;
+var<workgroup> redI: array<u32, ${wgSize}>;
+var<workgroup> topW: array<f32, ${topK}>;
+
+@compute @workgroup_size(${wgSize})
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+  let tid: u32 = lid.x;
+  let val: f32 = select(-1e30, inLogits[tid], tid < ${numExperts}u);
+  redV[tid] = val;
+  workgroupBarrier();
+  for (var st: u32 = ${wgSize / 2}u; st > 0u; st >>= 1u) {
+    if (tid < st) { redV[tid] = max(redV[tid], redV[tid + st]); }
+    workgroupBarrier();
+  }
+  let maxL: f32 = redV[0];
+
+  let eVal: f32 = select(0.0, exp(val - maxL), tid < ${numExperts}u);
+  probs[tid] = eVal;
+  redV[tid] = eVal;
+  workgroupBarrier();
+  for (var st: u32 = ${wgSize / 2}u; st > 0u; st >>= 1u) {
+    if (tid < st) { redV[tid] += redV[tid + st]; }
+    workgroupBarrier();
+  }
+  let invAll: f32 = 1.0 / redV[0];
+  probs[tid] = select(-2.0, probs[tid] * invAll, tid < ${numExperts}u);
+  workgroupBarrier();
+
+  for (var k: u32 = 0u; k < ${topK}u; k++) {
+    redV[tid] = probs[tid];
+    redI[tid] = tid;
+    workgroupBarrier();
+    for (var st: u32 = ${wgSize / 2}u; st > 0u; st >>= 1u) {
+      if (tid < st && redV[tid + st] > redV[tid]) {
+        redV[tid] = redV[tid + st];
+        redI[tid] = redI[tid + st];
+      }
+      workgroupBarrier();
+    }
+    if (tid == 0u) {
+      let bestIdx: u32 = redI[0];
+      outIds[k] = bestIdx;
+      topW[k] = redV[0];
+      probs[bestIdx] = -2.0;
+    }
+    workgroupBarrier();
+  }
+
+  if (tid == 0u) {
+    var topSum: f32 = 0.0;
+    for (var k: u32 = 0u; k < ${topK}u; k++) { topSum += topW[k]; }
+    let invTop: f32 = 1.0 / max(topSum, 1e-8);
+    for (var k: u32 = 0u; k < ${topK}u; k++) { outWeights[k] = topW[k] * invTop; }
+  }
+}`;
+}
+
+/**
+ * GPU MoE Router + Top-K Selection + Softmax Renormalization (single-WG version kept for unit tests).
  */
 export function buildMoeRouterTopKWGSL(
   dim: number,
   numExperts: number,
   topK: number,
 ): string {
+  const wgSize = Math.min(256, Math.max(32, numExperts));
   return `
 @group(0) @binding(0) var<storage, read_write> outIds: array<u32>;
 @group(0) @binding(1) var<storage, read_write> outWeights: array<f32>;
@@ -622,10 +966,10 @@ export function buildMoeRouterTopKWGSL(
 var<workgroup> logits: array<f32, ${numExperts}>;
 var<workgroup> probs: array<f32, ${numExperts}>;
 
-@compute @workgroup_size(32)
+@compute @workgroup_size(${wgSize})
 fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
-  let e: u32 = lid.x;
-  if (e < ${numExperts}u) {
+  let tid: u32 = lid.x;
+  for (var e: u32 = tid; e < ${numExperts}u; e += ${wgSize}u) {
     var s: f32 = 0.0;
     let base: u32 = e * ${dim}u;
     for (var i: u32 = 0u; i < ${dim}u; i++) {
@@ -635,7 +979,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
   }
   workgroupBarrier();
 
-  if (e == 0u) {
+  if (tid == 0u) {
     // Full softmax over all experts, then select top-K and renormalize (exact GraniteMoE spec)
     var maxL: f32 = -1e30;
     for (var i: u32 = 0u; i < ${numExperts}u; i++) {
@@ -687,7 +1031,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i: u32 = gid.x;
   if (i >= ${n}u) { return; }
   let g: f32 = gateIn[i];
-  outY[i] = (g / (1.0 + exp(-g))) * upIn[i];
+  let silu: f32 = select(0.0, g / (1.0 + exp(-max(g, -40.0))), g > -40.0);
+  outY[i] = silu * upIn[i];
 }`;
 }
 

@@ -30,6 +30,7 @@ export interface ManagedBuffer {
   readonly byteLength: number;
   readonly bucketBytes: number;
   readonly usage: number;
+  readonly destroyOnRelease?: boolean;
   refCount: number;
   released: boolean;
 }
@@ -93,6 +94,38 @@ export class BufferPool {
     return this.acquire(byteLength, storageUsage());
   }
 
+  /**
+   * Allocate an exact 256-byte-aligned storage buffer (no power-of-2 bloat!) that
+   * immediately destroys its underlying GPUBuffer on `release()`.
+   * Essential for multi-GB LLM weight matrices (saves ~4.5+ GiB VRAM on 30B MoE!).
+   */
+  acquireExactStorage(byteLength: number): ManagedBuffer {
+    const reqBytes = roundUp4(byteLength);
+    const alignedBytes = Math.max(256, Math.ceil(reqBytes / 256) * 256);
+    const usage = storageUsage();
+    const gpuBuffer = this.device.createBuffer({
+      size: alignedBytes,
+      usage,
+    });
+    const buf: ManagedBuffer = {
+      gpuBuffer,
+      byteLength: reqBytes,
+      bucketBytes: alignedBytes,
+      usage,
+      destroyOnRelease: true,
+      refCount: 1,
+      released: false,
+    };
+    this.poolMisses++;
+    this.allocations++;
+    this.allActive.add(buf);
+    this.activeBytes += buf.bucketBytes;
+    if (this.activeBytes > this.peakActiveBytes) {
+      this.peakActiveBytes = this.activeBytes;
+    }
+    return buf;
+  }
+
   acquireUniform(byteLength: number): ManagedBuffer {
     return this.acquire(byteLength, uniformUsage());
   }
@@ -111,6 +144,11 @@ export class BufferPool {
     buf.released = true;
     this.allActive.delete(buf);
     this.activeBytes -= buf.bucketBytes;
+
+    if (buf.destroyOnRelease) {
+      buf.gpuBuffer.destroy();
+      return;
+    }
 
     const k = this.key(buf.usage, buf.bucketBytes);
     let list = this.freeLists.get(k);

@@ -1,34 +1,42 @@
 /**
  * TensorScript v2 WebGPU LLM & MoE Inference Engine.
  *
- * Runs both:
- *   - IBM Granite-3.1-1B-A400M-Instruct (32-expert Top-8 MoE, 1.3B total / 400M active)
- *   - Qwen3-0.6B (Dense 28-layer GQA + QK-RMSNorm)
+ * Runs:
+ *   - IBM Granite-3.1-1B-A400M-Instruct (32-expert Top-8 MoE, 1.3B total / 400M active, Q4_0)
+ *   - Qwen3-30B-A3B (128-expert Top-8 MoE Reasoning, 30.5B total / 3.3B active, Q4_0, <17.5 GB VRAM!)
+ *   - Qwen3-0.6B (Dense 28-layer GQA + QK-RMSNorm, Q4_0)
  *
- * Key performance properties:
- * - Entire token forward pass encoded in ONE `runBatch()` (1 compute pass when unprofiled!).
+ * Key systems properties:
+ * - Zero-copy streaming GGUF loader (`fromGgufSource`): streams 1 tensor at a time (<250 MB peak JS heap!).
+ * - Compact f16-packed Q4 scales (`unpack2x16float` in WGSL): saves ~1.9 GB VRAM on 30B MoE!
+ * - Entire token forward pass encoded in ONE `runBatch()` (1 compute pass when unprofiled).
  * - Zero intermediate GPU->CPU syncs; only 4 bytes (next token ID) read back per token.
  * - Pre-allocated static KV-cache and scratch buffers (0 per-token allocations, 0 leaks).
  * - Full hardware WebGPU timestamp-query stage breakdown when `profileGpu = true`.
  */
 import type { ManagedBuffer } from "../runtime/bufferPool.js";
 import type { RuntimeContext } from "../runtime/device.js";
-import type { DispatchSpec } from "../runtime/executor.js";
+import type { DispatchSpec, PreparedDispatch } from "../runtime/executor.js";
 import {
-  convertQ6KToPackedQ4,
+  convertQ6KBytesToPackedQ4,
+  createMemoryGgufSource,
+  decodeTensorBytesAsF32,
+  dequantQ4_0Row,
   dequantQ6KRow,
   type GgufFile,
+  type GgufSource,
   type GgufTensorInfo,
   GgmlType,
   type PackedQ4Tensor,
-  parseGguf,
-  readTensorAsF32,
-  repackQ4Tensor,
+  parseGgufFromSource,
+  readTensorBytes,
+  repackQ4Bytes,
 } from "./gguf.js";
 import {
   buildArgmaxWGSL,
   buildGqaDecodeWGSL,
-  buildMoeRouterTopKWGSL,
+  buildMoeRouterGemvWGSL,
+  buildMoeTopKSoftmaxWGSL,
   buildQ4GateUpSwiGluWGSL,
   buildQ4GemvWGSL,
   buildQ4MoeDownWGSL,
@@ -39,7 +47,7 @@ import {
 import { type ChatMessage, GgufTokenizer } from "./tokenizer.js";
 
 export interface LlmModelConfig {
-  readonly arch: "granitemoe" | "qwen3";
+  readonly arch: "granitemoe" | "qwen3" | "qwen3moe";
   readonly name: string;
   readonly numLayers: number;
   readonly dim: number;
@@ -56,6 +64,8 @@ export interface LlmModelConfig {
   readonly residualScale: number;
   readonly logitScale: number;
   readonly hasQkNorm: boolean;
+  readonly useNeoXRope: boolean;
+  readonly supportsThinking: boolean;
   readonly numExperts: number;
   readonly topK: number;
 }
@@ -81,6 +91,7 @@ export interface LlmTokenTrace {
     readonly ffnOrMoeMs: number;
     readonly lmHeadMs: number;
   };
+  readonly kernelBreakdownMs?: Record<string, number>;
 }
 
 interface GpuQ4Matrix {
@@ -93,9 +104,7 @@ interface GpuQ4Matrix {
 interface LayerWeights {
   readonly attnNorm: ManagedBuffer;
   readonly ffnNorm: ManagedBuffer;
-  readonly wq: GpuQ4Matrix;
-  readonly wk: GpuQ4Matrix;
-  readonly wv: GpuQ4Matrix;
+  readonly wqkv: GpuQ4Matrix;
   readonly wo: GpuQ4Matrix;
   readonly qNorm: ManagedBuffer | null;
   readonly kNorm: ManagedBuffer | null;
@@ -103,7 +112,7 @@ interface LayerWeights {
   readonly wGate: GpuQ4Matrix | null;
   readonly wUp: GpuQ4Matrix | null;
   readonly wDown: GpuQ4Matrix | null;
-  // MoE FFN (GraniteMoE)
+  // MoE FFN (GraniteMoE / Qwen3-MoE)
   readonly routerW: ManagedBuffer | null;
   readonly wGateExps: GpuQ4Matrix | null;
   readonly wUpExps: GpuQ4Matrix | null;
@@ -111,7 +120,7 @@ interface LayerWeights {
 }
 
 function gridForQ4Gemv(outDim: number): [number, number, number] {
-  const wg = Math.ceil(outDim / 4);
+  const wg = Math.ceil(outDim / 8);
   if (wg <= 4096) return [wg, 1, 1];
   return [4096, Math.ceil(wg / 4096), 1];
 }
@@ -120,29 +129,29 @@ export class LlmEngine {
   readonly config: LlmModelConfig;
   readonly tokenizer: GgufTokenizer;
   private readonly ctx: RuntimeContext;
+  private _vramBytes = 0;
 
-  // Raw embedding bytes kept on CPU for O(1) exact Q6_K row lookup (only 4 KB/token)
+  // Compact raw embedding bytes kept on CPU for O(1) row lookup (only 4–8 KB/token)
   private readonly embdBytes: Uint8Array;
   private readonly embdRowBytes: number;
   private readonly embdType: GgmlType;
-  private readonly embdTmp = new Float32Array(2048);
+  private readonly embdTmp: Float32Array;
 
   // GPU weights
-  private readonly layers: LayerWeights[] = [];
+  private readonly layers: LayerWeights[];
   private readonly outputNorm: ManagedBuffer;
   private readonly lmHead: GpuQ4Matrix;
-  private readonly allOwnedBufs: ManagedBuffer[] = [];
+  private readonly allOwnedBufs: ManagedBuffer[];
 
   // Static KV cache & scratch buffers (0 per-token allocations)
-  private readonly kCaches: ManagedBuffer[] = [];
-  private readonly vCaches: ManagedBuffer[] = [];
+  private readonly kCaches: ManagedBuffer[];
+  private readonly vCaches: ManagedBuffer[];
   private readonly xBuf: ManagedBuffer;
   private readonly normBuf: ManagedBuffer;
-  private readonly qBuf: ManagedBuffer;
-  private readonly kBuf: ManagedBuffer;
-  private readonly vBuf: ManagedBuffer;
+  private readonly qkvBuf: ManagedBuffer;
   private readonly attnOutBuf: ManagedBuffer;
   private readonly ffnActBuf: ManagedBuffer;
+  private readonly routerLogitsBuf: ManagedBuffer | null;
   private readonly expertIdsBuf: ManagedBuffer | null;
   private readonly expertWeightsBuf: ManagedBuffer | null;
   private readonly logitsBuf: ManagedBuffer;
@@ -152,9 +161,7 @@ export class LlmEngine {
 
   // Pre-built WGSL shader strings
   private readonly wgslRmsNorm: string;
-  private readonly wgslWq: string;
-  private readonly wgslWk: string;
-  private readonly wgslWv: string;
+  private readonly wgslWqkv: string;
   private readonly wgslWoRes: string;
   private readonly wgslQkRope: string;
   private readonly wgslGqa: string;
@@ -165,27 +172,143 @@ export class LlmEngine {
   private readonly wgslDownResQ4_0?: string;
   private readonly wgslDownResQ4_1?: string;
   // MoE shaders
-  private readonly wgslRouter?: string;
+  private readonly wgslRouterGemv?: string;
+  private readonly wgslRouterTopK?: string;
   private readonly wgslMoeGateUpSwiGlu?: string;
   private readonly wgslMoeDownResQ4_0?: string;
   private readonly wgslMoeDownResQ4_1?: string;
 
-  // Pre-built dispatch plan (reused every single token!)
+  // Pre-built & pre-bound dispatch plan (reused every single token with ZERO per-token allocations!)
   private readonly tokenDispatches: DispatchSpec[] = [];
+  private readonly preparedDispatches: PreparedDispatch[];
+  private readonly tokenReadbackBuf: GPUBuffer;
   private readonly stageBuckets: ("attnProj" | "attnKv" | "ffnMoe" | "lmHead")[] = [];
   private pos = 0;
 
-  private constructor(
-    gguf: GgufFile,
+  private constructor(init: {
+    config: LlmModelConfig;
+    tokenizer: GgufTokenizer;
+    ctx: RuntimeContext;
+    vramBytes: number;
+    embdBytes: Uint8Array;
+    embdRowBytes: number;
+    embdType: GgmlType;
+    layers: LayerWeights[];
+    outputNorm: ManagedBuffer;
+    lmHead: GpuQ4Matrix;
+    allOwnedBufs: ManagedBuffer[];
+    kCaches: ManagedBuffer[];
+    vCaches: ManagedBuffer[];
+  }) {
+    this.config = init.config;
+    this.tokenizer = init.tokenizer;
+    this.ctx = init.ctx;
+    this._vramBytes = init.vramBytes;
+    this.embdBytes = init.embdBytes;
+    this.embdRowBytes = init.embdRowBytes;
+    this.embdType = init.embdType;
+    this.embdTmp = new Float32Array(init.config.dim);
+    this.layers = init.layers;
+    this.outputNorm = init.outputNorm;
+    this.lmHead = init.lmHead;
+    this.allOwnedBufs = init.allOwnedBufs;
+    this.kCaches = init.kCaches;
+    this.vCaches = init.vCaches;
+
+    const alloc = (bytes: number): ManagedBuffer => {
+      const b = this.ctx.bufferPool.acquireExactStorage(bytes);
+      this.allOwnedBufs.push(b);
+      this._vramBytes += b.bucketBytes;
+      return b;
+    };
+
+    const { dim, ffnDim, nHeads, nKvHeads, headDim, vocabSize, maxSeq, numExperts, topK } =
+      this.config;
+    const qDim = nHeads * headDim;
+    const kvDim = nKvHeads * headDim;
+    const activeFfn = numExperts > 0 ? topK * ffnDim : ffnDim;
+
+    this.xBuf = alloc(dim * 4);
+    this.normBuf = alloc(dim * 4);
+    this.qkvBuf = alloc((qDim + 2 * kvDim) * 4);
+    this.attnOutBuf = alloc(qDim * 4);
+    this.ffnActBuf = alloc(activeFfn * 4);
+    this.routerLogitsBuf = numExperts > 0 ? alloc(numExperts * 4) : null;
+    this.expertIdsBuf = numExperts > 0 ? alloc(topK * 4) : null;
+    this.expertWeightsBuf = numExperts > 0 ? alloc(topK * 4) : null;
+    this.logitsBuf = alloc(vocabSize * 4);
+    this.tokenOutBuf = alloc(4);
+    this.posBuf = alloc(4);
+
+    // Compile fused WGSL shaders
+    this.wgslRmsNorm = buildRmsNormWGSL(dim, this.config.rmsEps);
+    this.wgslWqkv = buildQ4GemvWGSL(dim, qDim + 2 * kvDim, false);
+    this.wgslWoRes = buildQ4GemvWGSL(qDim, dim, false, 1.0, this.config.residualScale);
+    this.wgslQkRope = buildQkRopeKvWriteWGSL(
+      nHeads,
+      nKvHeads,
+      headDim,
+      maxSeq,
+      this.config.ropeFreqBase,
+      this.config.rmsEps,
+      this.config.hasQkNorm,
+      this.config.useNeoXRope,
+      true,
+    );
+    this.wgslGqa = buildGqaDecodeWGSL(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale);
+    this.wgslLmHead = buildQ4GemvWGSL(
+      dim,
+      vocabSize,
+      this.lmHead.isQ4_1,
+      1.0 / this.config.logitScale,
+    );
+    this.wgslArgmax = buildArgmaxWGSL(vocabSize);
+
+    if (numExperts > 0) {
+      this.wgslRouterGemv = buildMoeRouterGemvWGSL(dim, numExperts);
+      this.wgslRouterTopK = buildMoeTopKSoftmaxWGSL(numExperts, topK);
+      this.wgslMoeGateUpSwiGlu = buildQ4MoeGateUpSwiGluWGSL(dim, ffnDim);
+      this.wgslMoeDownResQ4_0 = buildQ4MoeDownWGSL(
+        ffnDim,
+        dim,
+        topK,
+        false,
+        this.config.residualScale,
+      );
+      this.wgslMoeDownResQ4_1 = buildQ4MoeDownWGSL(
+        ffnDim,
+        dim,
+        topK,
+        true,
+        this.config.residualScale,
+      );
+    } else {
+      this.wgslGateUpSwiGlu = buildQ4GateUpSwiGluWGSL(dim, ffnDim);
+      this.wgslDownResQ4_0 = buildQ4GemvWGSL(ffnDim, dim, false, 1.0, this.config.residualScale);
+      this.wgslDownResQ4_1 = buildQ4GemvWGSL(ffnDim, dim, true, 1.0, this.config.residualScale);
+    }
+
+    this.buildTokenDispatchPlan();
+    this.preparedDispatches = this.ctx.executor.prepareBatch(this.tokenDispatches);
+    this.tokenReadbackBuf = this.ctx.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  /** Stream a GGUF of any size (including 17+ GB 30B MoE) tensor-by-tensor directly to WebGPU. */
+  static async fromGgufSource(
+    source: GgufSource,
     ctx: RuntimeContext,
     maxSeq = 1024,
     onProgress?: (pct: number, msg: string) => void,
-  ) {
-    this.ctx = ctx;
-    this.tokenizer = new GgufTokenizer(gguf);
+  ): Promise<LlmEngine> {
+    onProgress?.(2, "PARSING GGUF HEADER...");
+    const gguf: GgufFile = await parseGgufFromSource(source);
+    const tokenizer = new GgufTokenizer(gguf);
 
     const archRaw = String(gguf.metadata.get("general.architecture") ?? "");
-    if (archRaw !== "granitemoe" && archRaw !== "qwen3") {
+    if (archRaw !== "granitemoe" && archRaw !== "qwen3" && archRaw !== "qwen3moe") {
       throw new Error(`[LlmEngine] Unsupported GGUF architecture: ${archRaw}`);
     }
     const p = archRaw;
@@ -196,20 +319,24 @@ export class LlmEngine {
     const nHeads = getNum("attention.head_count", 16);
     const nKvHeads = getNum("attention.head_count_kv", 8);
     const headDim =
-      archRaw === "qwen3"
+      archRaw === "qwen3" || archRaw === "qwen3moe"
         ? getNum("attention.key_length", 128)
         : Math.floor(dim / nHeads);
+    const ffnDim =
+      archRaw === "qwen3moe"
+        ? getNum("expert_feed_forward_length", 768)
+        : getNum("feed_forward_length", 512);
 
     const embdInfo = gguf.tensors.get("token_embd.weight");
     if (!embdInfo) throw new Error("[LlmEngine] Missing token_embd.weight");
     const vocabSize = embdInfo.dims[1]!;
 
-    this.config = {
+    const config: LlmModelConfig = {
       arch: archRaw,
       name: String(gguf.metadata.get("general.name") ?? archRaw),
       numLayers: getNum("block_count", 24),
       dim,
-      ffnDim: getNum("feed_forward_length", 512),
+      ffnDim,
       nHeads,
       nKvHeads,
       headDim,
@@ -221,166 +348,176 @@ export class LlmEngine {
       attnScale: getNum("attention.scale", 1.0 / Math.sqrt(headDim)),
       residualScale: getNum("residual_scale", 1.0),
       logitScale: getNum("logit_scale", 1.0),
-      hasQkNorm: archRaw === "qwen3",
+      hasQkNorm: archRaw === "qwen3" || archRaw === "qwen3moe",
+      useNeoXRope: archRaw === "qwen3" || archRaw === "qwen3moe",
+      supportsThinking: archRaw === "qwen3" || archRaw === "qwen3moe",
       numExperts: getNum("expert_count", 0),
       topK: getNum("expert_used_count", 0),
     };
 
+    const allOwnedBufs: ManagedBuffer[] = [];
+    let vramBytes = 0;
+
     const alloc = (bytes: number): ManagedBuffer => {
-      const b = ctx.bufferPool.acquireStorage(bytes);
-      this.allOwnedBufs.push(b);
+      const b = ctx.bufferPool.acquireExactStorage(bytes);
+      allOwnedBufs.push(b);
+      vramBytes += b.bucketBytes;
       return b;
     };
 
-    const uploadF32 = (info: GgufTensorInfo): ManagedBuffer => {
-      const arr = readTensorAsF32(gguf, info);
+    const uploadF32 = async (name: string): Promise<ManagedBuffer> => {
+      const info = gguf.tensors.get(name);
+      if (!info) throw new Error(`[LlmEngine] Missing tensor: ${name}`);
+      const raw = await readTensorBytes(gguf, info);
+      const arr = decodeTensorBytesAsF32(raw, info);
       const b = alloc(arr.byteLength);
       ctx.bufferPool.upload(b, arr);
       return b;
     };
 
-    const uploadQ4 = (packed: PackedQ4Tensor): GpuQ4Matrix => {
+    const uploadPackedQ4 = (packed: PackedQ4Tensor): GpuQ4Matrix => {
       const quants = alloc(packed.quants.byteLength);
       ctx.bufferPool.upload(quants, packed.quants);
-      const scales = alloc(packed.scales.byteLength);
-      ctx.bufferPool.upload(scales, packed.scales);
+      const scales = alloc(packed.scalesU32.byteLength);
+      ctx.bufferPool.upload(scales, packed.scalesU32);
       let mins: ManagedBuffer | null = null;
-      if (packed.isQ4_1 && packed.mins) {
-        mins = alloc(packed.mins.byteLength);
-        ctx.bufferPool.upload(mins, packed.mins);
+      if (packed.isQ4_1 && packed.minsU32) {
+        mins = alloc(packed.minsU32.byteLength);
+        ctx.bufferPool.upload(mins, packed.minsU32);
       }
       return { quants, scales, mins, isQ4_1: packed.isQ4_1 };
     };
 
-    const loadQ4Tensor = (name: string): GpuQ4Matrix => {
+    const loadQ4Tensor = async (name: string): Promise<GpuQ4Matrix> => {
       const info = gguf.tensors.get(name);
       if (!info) throw new Error(`[LlmEngine] Missing tensor: ${name}`);
-      if (info.type === GgmlType.Q6_K) {
-        return uploadQ4(convertQ6KToPackedQ4(gguf, info));
-      }
-      return uploadQ4(repackQ4Tensor(gguf, info));
+      const raw = await readTensorBytes(gguf, info);
+      const packed =
+        info.type === GgmlType.Q6_K
+          ? convertQ6KBytesToPackedQ4(raw, info)
+          : repackQ4Bytes(raw, info);
+      return uploadPackedQ4(packed);
     };
 
-    // 1. Embeddings (keep compact Q6_K slice on CPU for O(1) exact row lookup)
-    onProgress?.(10, "REPACKING EMBEDDINGS & LM_HEAD...");
-    this.embdType = embdInfo.type;
-    this.embdRowBytes =
-      embdInfo.type === GgmlType.Q6_K ? (dim / 256) * 210 : dim * 4;
-    this.embdBytes = gguf.bytes.slice(
-      gguf.dataStart + embdInfo.offset,
-      gguf.dataStart + embdInfo.offset + embdInfo.byteLength,
-    );
+    const loadFusedQkvTensor = async (pfx: string): Promise<GpuQ4Matrix> => {
+      const names = [`${pfx}.attn_q.weight`, `${pfx}.attn_k.weight`, `${pfx}.attn_v.weight`];
+      const parts: PackedQ4Tensor[] = [];
+      let totalBlocks = 0;
+      for (const name of names) {
+        const info = gguf.tensors.get(name);
+        if (!info) throw new Error(`[LlmEngine] Missing tensor: ${name}`);
+        const raw = await readTensorBytes(gguf, info);
+        const packed = repackQ4Bytes(raw, info);
+        parts.push(packed);
+        totalBlocks += packed.numBlocks;
+      }
+      const quants = new Uint32Array(totalBlocks * 4);
+      const scalesU32 = new Uint32Array(Math.ceil(totalBlocks / 2));
+      const scalesU16 = new Uint16Array(scalesU32.buffer);
+      let blkOff = 0;
+      for (const part of parts) {
+        quants.set(part.quants, blkOff * 4);
+        const srcU16 = new Uint16Array(part.scalesU32.buffer, 0, part.numBlocks);
+        scalesU16.set(srcU16, blkOff);
+        blkOff += part.numBlocks;
+      }
+      return uploadPackedQ4({ quants, scalesU32, minsU32: null, isQ4_1: false, numBlocks: totalBlocks });
+    };
 
-    const outInfo = gguf.tensors.get("output.weight") ?? embdInfo;
-    this.lmHead = loadQ4Tensor(outInfo.name);
-    this.outputNorm = uploadF32(gguf.tensors.get("output_norm.weight")!);
+    try {
+      // 1. Embeddings (compact quantized bytes kept on CPU for O(1) exact row lookup)
+      onProgress?.(6, "STREAMING EMBEDDINGS & LM_HEAD...");
+      const embdType = embdInfo.type;
+      const embdRowBytes =
+        embdType === GgmlType.Q6_K
+          ? (dim / 256) * 210
+          : embdType === GgmlType.Q4_0
+            ? (dim / 32) * 18
+            : dim * 4;
+      const embdBytes = await readTensorBytes(gguf, embdInfo);
 
-    // 2. Upload all transformer layers
-    for (let l = 0; l < this.config.numLayers; l++) {
-      onProgress?.(
-        20 + (l / this.config.numLayers) * 70,
-        `UPLOADING LAYER ${l + 1}/${this.config.numLayers}...`,
-      );
-      const pfx = `blk.${l}`;
-      const isMoe = this.config.numExperts > 0;
-      this.layers.push({
-        attnNorm: uploadF32(gguf.tensors.get(`${pfx}.attn_norm.weight`)!),
-        ffnNorm: uploadF32(gguf.tensors.get(`${pfx}.ffn_norm.weight`)!),
-        wq: loadQ4Tensor(`${pfx}.attn_q.weight`),
-        wk: loadQ4Tensor(`${pfx}.attn_k.weight`),
-        wv: loadQ4Tensor(`${pfx}.attn_v.weight`),
-        wo: loadQ4Tensor(`${pfx}.attn_output.weight`),
-        qNorm: this.config.hasQkNorm
-          ? uploadF32(gguf.tensors.get(`${pfx}.attn_q_norm.weight`)!)
-          : null,
-        kNorm: this.config.hasQkNorm
-          ? uploadF32(gguf.tensors.get(`${pfx}.attn_k_norm.weight`)!)
-          : null,
-        wGate: isMoe ? null : loadQ4Tensor(`${pfx}.ffn_gate.weight`),
-        wUp: isMoe ? null : loadQ4Tensor(`${pfx}.ffn_up.weight`),
-        wDown: isMoe ? null : loadQ4Tensor(`${pfx}.ffn_down.weight`),
-        routerW: isMoe ? uploadF32(gguf.tensors.get(`${pfx}.ffn_gate_inp.weight`)!) : null,
-        wGateExps: isMoe ? loadQ4Tensor(`${pfx}.ffn_gate_exps.weight`) : null,
-        wUpExps: isMoe ? loadQ4Tensor(`${pfx}.ffn_up_exps.weight`) : null,
-        wDownExps: isMoe ? loadQ4Tensor(`${pfx}.ffn_down_exps.weight`) : null,
+      const outInfo = gguf.tensors.get("output.weight");
+      const lmHead = outInfo
+        ? await loadQ4Tensor("output.weight")
+        : uploadPackedQ4(
+            embdType === GgmlType.Q6_K
+              ? convertQ6KBytesToPackedQ4(embdBytes, embdInfo)
+              : repackQ4Bytes(embdBytes, embdInfo),
+          );
+      const outputNorm = await uploadF32("output_norm.weight");
+
+      // 2. Stream all transformer layers one tensor at a time directly into WebGPU!
+      const layers: LayerWeights[] = [];
+      const kCaches: ManagedBuffer[] = [];
+      const vCaches: ManagedBuffer[] = [];
+      const isMoe = config.numExperts > 0;
+
+      for (let l = 0; l < config.numLayers; l++) {
+        const gbLoaded = (vramBytes / 1073741824).toFixed(2);
+        onProgress?.(
+          10 + (l / config.numLayers) * 84,
+          `STREAMING LAYER ${l + 1}/${config.numLayers} (${gbLoaded} GiB VRAM)...`,
+        );
+        const pfx = `blk.${l}`;
+        layers.push({
+          attnNorm: await uploadF32(`${pfx}.attn_norm.weight`),
+          ffnNorm: await uploadF32(`${pfx}.ffn_norm.weight`),
+          wqkv: await loadFusedQkvTensor(pfx),
+          wo: await loadQ4Tensor(`${pfx}.attn_output.weight`),
+          qNorm: config.hasQkNorm ? await uploadF32(`${pfx}.attn_q_norm.weight`) : null,
+          kNorm: config.hasQkNorm ? await uploadF32(`${pfx}.attn_k_norm.weight`) : null,
+          wGate: isMoe ? null : await loadQ4Tensor(`${pfx}.ffn_gate.weight`),
+          wUp: isMoe ? null : await loadQ4Tensor(`${pfx}.ffn_up.weight`),
+          wDown: isMoe ? null : await loadQ4Tensor(`${pfx}.ffn_down.weight`),
+          routerW: isMoe ? await uploadF32(`${pfx}.ffn_gate_inp.weight`) : null,
+          wGateExps: isMoe ? await loadQ4Tensor(`${pfx}.ffn_gate_exps.weight`) : null,
+          wUpExps: isMoe ? await loadQ4Tensor(`${pfx}.ffn_up_exps.weight`) : null,
+          wDownExps: isMoe ? await loadQ4Tensor(`${pfx}.ffn_down_exps.weight`) : null,
+        });
+
+        const kvBytes = nKvHeads * maxSeq * headDim * 4;
+        kCaches.push(alloc(kvBytes));
+        vCaches.push(alloc(kvBytes));
+      }
+
+      onProgress?.(96, "COMPILING FUSED WGSL PIPELINE...");
+      const engine = new LlmEngine({
+        config,
+        tokenizer,
+        ctx,
+        vramBytes,
+        embdBytes,
+        embdRowBytes,
+        embdType,
+        layers,
+        outputNorm,
+        lmHead,
+        allOwnedBufs,
+        kCaches,
+        vCaches,
       });
-
-      const kvBytes = nKvHeads * maxSeq * headDim * 4;
-      this.kCaches.push(alloc(kvBytes));
-      this.vCaches.push(alloc(kvBytes));
+      onProgress?.(100, "MODEL READY");
+      return engine;
+    } catch (err) {
+      for (const b of allOwnedBufs) ctx.bufferPool.release(b);
+      throw err;
     }
-
-    // 3. Allocate static scratch buffers
-    const qDim = nHeads * headDim;
-    const kvDim = nKvHeads * headDim;
-    const activeFfn = this.config.numExperts > 0 ? this.config.topK * this.config.ffnDim : this.config.ffnDim;
-
-    this.xBuf = alloc(dim * 4);
-    this.normBuf = alloc(dim * 4);
-    this.qBuf = alloc(qDim * 4);
-    this.kBuf = alloc(kvDim * 4);
-    this.vBuf = alloc(kvDim * 4);
-    this.attnOutBuf = alloc(qDim * 4);
-    this.ffnActBuf = alloc(activeFfn * 4);
-    this.expertIdsBuf = this.config.numExperts > 0 ? alloc(this.config.topK * 4) : null;
-    this.expertWeightsBuf = this.config.numExperts > 0 ? alloc(this.config.topK * 4) : null;
-    this.logitsBuf = alloc(vocabSize * 4);
-    this.tokenOutBuf = alloc(4);
-    this.posBuf = alloc(4);
-
-    // 4. Compile WGSL shaders (fused Gate+Up+SwiGLU + fused Residual Add!)
-    onProgress?.(92, "BUILDING WGSL DISPATCH GRAPH...");
-    this.wgslRmsNorm = buildRmsNormWGSL(dim, this.config.rmsEps);
-    this.wgslWq = buildQ4GemvWGSL(dim, qDim, false);
-    this.wgslWk = buildQ4GemvWGSL(dim, kvDim, false);
-    this.wgslWv = buildQ4GemvWGSL(dim, kvDim, false);
-    this.wgslWoRes = buildQ4GemvWGSL(qDim, dim, false, 1.0, this.config.residualScale);
-    this.wgslQkRope = buildQkRopeKvWriteWGSL(
-      nHeads,
-      nKvHeads,
-      headDim,
-      maxSeq,
-      this.config.ropeFreqBase,
-      this.config.rmsEps,
-      this.config.hasQkNorm,
-      this.config.arch === "qwen3",
-    );
-    this.wgslGqa = buildGqaDecodeWGSL(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale);
-    this.wgslLmHead = buildQ4GemvWGSL(dim, vocabSize, this.lmHead.isQ4_1, 1.0 / this.config.logitScale);
-    this.wgslArgmax = buildArgmaxWGSL(vocabSize);
-
-    if (this.config.numExperts > 0) {
-      this.wgslRouter = buildMoeRouterTopKWGSL(dim, this.config.numExperts, this.config.topK);
-      this.wgslMoeGateUpSwiGlu = buildQ4MoeGateUpSwiGluWGSL(dim, this.config.ffnDim);
-      this.wgslMoeDownResQ4_0 = buildQ4MoeDownWGSL(this.config.ffnDim, dim, this.config.topK, false, this.config.residualScale);
-      this.wgslMoeDownResQ4_1 = buildQ4MoeDownWGSL(this.config.ffnDim, dim, this.config.topK, true, this.config.residualScale);
-    } else {
-      this.wgslGateUpSwiGlu = buildQ4GateUpSwiGluWGSL(dim, this.config.ffnDim);
-      this.wgslDownResQ4_0 = buildQ4GemvWGSL(this.config.ffnDim, dim, false, 1.0, this.config.residualScale);
-      this.wgslDownResQ4_1 = buildQ4GemvWGSL(this.config.ffnDim, dim, true, 1.0, this.config.residualScale);
-    }
-
-    // 5. Pre-build static dispatch list for an ENTIRE token forward pass (0 per-token JS allocations!)
-    this.buildTokenDispatchPlan();
-    onProgress?.(100, "MODEL READY");
   }
 
+  /** Convenience loader for smaller in-memory GGUF Uint8Arrays (<2 GB). */
   static async fromGgufBytes(
     bytes: Uint8Array,
     ctx: RuntimeContext,
     maxSeq = 1024,
     onProgress?: (pct: number, msg: string) => void,
   ): Promise<LlmEngine> {
-    onProgress?.(5, "PARSING GGUF HEADER...");
-    const gguf = parseGguf(bytes);
-    return new LlmEngine(gguf, ctx, maxSeq, onProgress);
+    return LlmEngine.fromGgufSource(createMemoryGgufSource(bytes), ctx, maxSeq, onProgress);
   }
 
   private buildTokenDispatchPlan(): void {
     const { dim, ffnDim, nHeads, nKvHeads, vocabSize, numExperts, topK } = this.config;
     const qDim = nHeads * this.config.headDim;
     const kvDim = nKvHeads * this.config.headDim;
-    const activeFfn = numExperts > 0 ? topK * ffnDim : ffnDim;
 
     const push = (
       spec: DispatchSpec,
@@ -395,29 +532,19 @@ export class LlmEngine {
 
     for (let l = 0; l < this.config.numLayers; l++) {
       const L = this.layers[l]!;
-      // 1. Attention RMSNorm + Q/K/V projections
+      // 1. Attention RMSNorm + Fused Q+K+V projection (1 dispatch instead of 3!)
       push(
         { key: this.wgslRmsNorm, wgsl: this.wgslRmsNorm, buffers: [this.normBuf, this.xBuf, L.attnNorm], workgroups: [1, 1, 1], label: `l${l}_anorm` },
         "attnProj",
       );
       push(
-        { key: this.wgslWq, wgsl: this.wgslWq, buffers: q4Bufs(this.qBuf, this.normBuf, L.wq), workgroups: gridForQ4Gemv(qDim), label: `l${l}_wq` },
-        "attnProj",
-      );
-      push(
-        { key: this.wgslWk, wgsl: this.wgslWk, buffers: q4Bufs(this.kBuf, this.normBuf, L.wk), workgroups: gridForQ4Gemv(kvDim), label: `l${l}_wk` },
-        "attnProj",
-      );
-      push(
-        { key: this.wgslWv, wgsl: this.wgslWv, buffers: q4Bufs(this.vBuf, this.normBuf, L.wv), workgroups: gridForQ4Gemv(kvDim), label: `l${l}_wv` },
+        { key: this.wgslWqkv, wgsl: this.wgslWqkv, buffers: q4Bufs(this.qkvBuf, this.normBuf, L.wqkv), workgroups: gridForQ4Gemv(qDim + 2 * kvDim), label: `l${l}_qkv` },
         "attnProj",
       );
 
-      // 2. QK-Norm + RoPE + KV-cache write + GQA Attention
+      // 2. QK-Norm + RoPE + KV-cache write + Vectorized GQA Attention
       const ropeBufs: ManagedBuffer[] = [
-        this.qBuf,
-        this.kBuf,
-        this.vBuf,
+        this.qkvBuf,
         this.kCaches[l]!,
         this.vCaches[l]!,
         this.posBuf,
@@ -428,11 +555,11 @@ export class LlmEngine {
         "attnKv",
       );
       push(
-        { key: this.wgslGqa, wgsl: this.wgslGqa, buffers: [this.attnOutBuf, this.qBuf, this.kCaches[l]!, this.vCaches[l]!, this.posBuf], workgroups: [nHeads, 1, 1], label: `l${l}_gqa` },
+        { key: this.wgslGqa, wgsl: this.wgslGqa, buffers: [this.attnOutBuf, this.qkvBuf, this.kCaches[l]!, this.vCaches[l]!, this.posBuf], workgroups: [nHeads, 1, 1], label: `l${l}_gqa` },
         "attnKv",
       );
 
-      // 3. Fused Attention output projection + residual add directly into xBuf!
+      // 3. Fused Attention output projection + residual add directly into xBuf
       push(
         { key: this.wgslWoRes, wgsl: this.wgslWoRes, buffers: q4Bufs(this.xBuf, this.attnOutBuf, L.wo), workgroups: gridForQ4Gemv(dim), label: `l${l}_wo_res` },
         "attnProj",
@@ -445,9 +572,25 @@ export class LlmEngine {
       );
 
       if (numExperts > 0) {
-        // MoE Router -> Fused Top-K Gate+Up+SwiGLU -> Fused Down+WeightedSum+Residual!
+        // Coalesced Multi-WG MoE Router GEMV -> Softmax Top-K -> Fused Gate+Up+SwiGLU -> Fused Down+Sum+Res
         push(
-          { key: this.wgslRouter!, wgsl: this.wgslRouter!, buffers: [this.expertIdsBuf!, this.expertWeightsBuf!, this.normBuf, L.routerW!], workgroups: [1, 1, 1], label: `l${l}_router` },
+          {
+            key: this.wgslRouterGemv!,
+            wgsl: this.wgslRouterGemv!,
+            buffers: [this.routerLogitsBuf!, this.normBuf, L.routerW!],
+            workgroups: [Math.ceil(numExperts / 4), 1, 1],
+            label: `l${l}_router_gemv`,
+          },
+          "ffnMoe",
+        );
+        push(
+          {
+            key: this.wgslRouterTopK!,
+            wgsl: this.wgslRouterTopK!,
+            buffers: [this.expertIdsBuf!, this.expertWeightsBuf!, this.routerLogitsBuf!],
+            workgroups: [1, 1, 1],
+            label: `l${l}_router_topk`,
+          },
           "ffnMoe",
         );
         push(
@@ -463,7 +606,7 @@ export class LlmEngine {
               L.wUpExps!.scales,
               this.expertIdsBuf!,
             ],
-            workgroups: [Math.ceil(ffnDim / 4), topK, 1],
+            workgroups: [Math.ceil(ffnDim / 8), topK, 1],
             label: `l${l}_moe_gate_up_swiglu`,
           },
           "ffnMoe",
@@ -479,11 +622,11 @@ export class LlmEngine {
         ];
         if (L.wDownExps!.isQ4_1 && L.wDownExps!.mins) downBufs.push(L.wDownExps!.mins);
         push(
-          { key: downWgsl, wgsl: downWgsl, buffers: downBufs, workgroups: [Math.ceil(dim / 4), 1, 1], label: `l${l}_moe_down_res` },
+          { key: downWgsl, wgsl: downWgsl, buffers: downBufs, workgroups: [Math.ceil(dim / 8), 1, 1], label: `l${l}_moe_down_res` },
           "ffnMoe",
         );
       } else {
-        // Fused Dense Gate+Up+SwiGLU -> Fused Down+Residual!
+        // Fused Dense Gate+Up+SwiGLU -> Fused Down+Residual
         push(
           {
             key: this.wgslGateUpSwiGlu!,
@@ -509,7 +652,7 @@ export class LlmEngine {
       }
     }
 
-    // 6. Final RMSNorm + LM Head + GPU Argmax
+    // 5. Final RMSNorm + LM Head + GPU Argmax
     push(
       { key: this.wgslRmsNorm, wgsl: this.wgslRmsNorm, buffers: [this.normBuf, this.xBuf, this.outputNorm], workgroups: [1, 1, 1], label: "final_norm" },
       "lmHead",
@@ -536,6 +679,10 @@ export class LlmEngine {
     return this.pos;
   }
 
+  get vramBytes(): number {
+    return this._vramBytes;
+  }
+
   /** Return all unique compiled WGSL kernels in execution order for the Mission Control inspector. */
   getKernelInspection(): LlmKernelEntry[] {
     const { dim, ffnDim, nHeads, nKvHeads, vocabSize, numLayers, numExperts, topK } = this.config;
@@ -543,14 +690,14 @@ export class LlmEngine {
     const kvDim = nKvHeads * this.config.headDim;
     const entries: LlmKernelEntry[] = [
       { id: "rmsnorm", name: "RMSNORM", stage: "attnProj", dispatchesPerToken: numLayers * 2 + 1, workgroups: [1, 1, 1], wgsl: this.wgslRmsNorm },
-      { id: "q4_wq", name: "Q4_GEMV_QKV", stage: "attnProj", dispatchesPerToken: numLayers * 3, workgroups: gridForQ4Gemv(qDim), wgsl: this.wgslWq },
+      { id: "q4_qkv", name: "Q4_FUSED_QKV", stage: "attnProj", dispatchesPerToken: numLayers, workgroups: gridForQ4Gemv(qDim + 2 * kvDim), wgsl: this.wgslWqkv },
       { id: "rope_kv", name: this.config.hasQkNorm ? "QK_NORM_ROPE_KV" : "ROPE_KV_WRITE", stage: "attnKv", dispatchesPerToken: numLayers, workgroups: [nHeads + nKvHeads, 1, 1], wgsl: this.wgslQkRope },
       { id: "gqa", name: "GQA_ATTN_DECODE", stage: "attnKv", dispatchesPerToken: numLayers, workgroups: [nHeads, 1, 1], wgsl: this.wgslGqa },
       { id: "wo_res", name: "Q4_OUT_RESIDUAL", stage: "attnProj", dispatchesPerToken: numLayers, workgroups: gridForQ4Gemv(dim), wgsl: this.wgslWoRes },
     ];
     if (numExperts > 0) {
       entries.push(
-        { id: "router", name: `MOE_ROUTER_TOP${topK}`, stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [1, 1, 1], wgsl: this.wgslRouter! },
+        { id: "router", name: `MOE_ROUTER_${numExperts}X${topK}`, stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [Math.ceil(numExperts / 4), 1, 1], wgsl: this.wgslRouterGemv! },
         { id: "moe_gu", name: "MOE_GATE_UP_SWIGLU", stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [Math.ceil(ffnDim / 4), topK, 1], wgsl: this.wgslMoeGateUpSwiGlu! },
         { id: "moe_down", name: "MOE_DOWN_SUM_RES", stage: "ffnMoe", dispatchesPerToken: numLayers, workgroups: [Math.ceil(dim / 4), 1, 1], wgsl: this.wgslMoeDownResQ4_0! },
       );
@@ -575,10 +722,12 @@ export class LlmEngine {
     const t0 = performance.now();
     const { dim, embedScale } = this.config;
 
-    // 1. Exact embedding lookup on CPU (4 KB upload)
-    const rowSlice = this.embdTmp.subarray(0, dim);
+    // 1. Exact embedding lookup on CPU (4-8 KB upload)
+    const rowSlice = this.embdTmp;
     if (this.embdType === GgmlType.Q6_K) {
       dequantQ6KRow(this.embdBytes, tokenId * this.embdRowBytes, dim, rowSlice);
+    } else if (this.embdType === GgmlType.Q4_0) {
+      dequantQ4_0Row(this.embdBytes, tokenId * this.embdRowBytes, dim, rowSlice);
     } else {
       const dv = new DataView(
         this.embdBytes.buffer,
@@ -595,12 +744,17 @@ export class LlmEngine {
     this.ctx.bufferPool.upload(this.xBuf, rowSlice);
     this.ctx.bufferPool.upload(this.posBuf, this.posU32);
 
-    // 2. Run ALL layers + LM Head + Argmax in ONE batch submission!
-    const batch = await this.ctx.executor.runBatch(this.tokenDispatches, profileGpu);
+    // 2. Run ALL layers + LM Head + Argmax + 4-byte token copy in ONE single queue.submit()!
+    const batch = await this.ctx.executor.runPreparedBatch(this.preparedDispatches, profileGpu, {
+      src: this.tokenOutBuf.gpuBuffer,
+      dst: this.tokenReadbackBuf,
+      bytes: 4,
+    });
 
-    // 3. Read back ONLY 4 bytes (next token ID) — plus optional 32 bytes for MoE expert telemetry
-    const tokArr = await this.ctx.bufferPool.readUint32(this.tokenOutBuf, 1);
-    const nextToken = tokArr[0]!;
+    // 3. Map the already-copied 4-byte token ID (ZERO second submit!)
+    await this.tokenReadbackBuf.mapAsync(GPUMapMode.READ, 0, 4);
+    const nextToken = new Uint32Array(this.tokenReadbackBuf.getMappedRange(0, 4))[0]!;
+    this.tokenReadbackBuf.unmap();
     let activeExperts: number[] | undefined;
     if (profileGpu && this.expertIdsBuf && this.config.topK > 0) {
       const expArr = await this.ctx.bufferPool.readUint32(this.expertIdsBuf, this.config.topK);
@@ -610,11 +764,13 @@ export class LlmEngine {
 
     const wallMs = performance.now() - t0;
     let stages: LlmTokenTrace["stages"];
+    let kernelBreakdownMs: Record<string, number> | undefined;
     if (profileGpu && batch.perKernelGpuMs) {
       let attnProjMs = 0;
       let attnKvMs = 0;
       let ffnOrMoeMs = 0;
       let lmHeadMs = 0;
+      kernelBreakdownMs = {};
       for (let i = 0; i < batch.perKernelGpuMs.length; i++) {
         const ms = batch.perKernelGpuMs[i]!;
         const b = this.stageBuckets[i]!;
@@ -622,6 +778,9 @@ export class LlmEngine {
         else if (b === "attnKv") attnKvMs += ms;
         else if (b === "ffnMoe") ffnOrMoeMs += ms;
         else lmHeadMs += ms;
+        const rawLabel = this.tokenDispatches[i]!.label ?? "other";
+        const kind = rawLabel.replace(/^l\d+_/, "");
+        kernelBreakdownMs[kind] = (kernelBreakdownMs[kind] ?? 0) + ms;
       }
       stages = { attnProjMs, attnKvMs, ffnOrMoeMs, lmHeadMs };
     }
@@ -633,6 +792,7 @@ export class LlmEngine {
       gpuMs: batch.gpuTimeMs ?? null,
       activeExperts,
       stages,
+      kernelBreakdownMs,
     };
   }
 
@@ -641,15 +801,17 @@ export class LlmEngine {
     messages: readonly ChatMessage[],
     options: {
       maxNewTokens?: number;
+      enableThinking?: boolean;
       profileEvery?: number;
       onToken?: (trace: LlmTokenTrace) => void;
     } = {},
   ): Promise<{ text: string; tokens: number[]; prefillMs: number; decodeTokPerSec: number }> {
-    const maxNew = options.maxNewTokens ?? 128;
+    const maxNew = options.maxNewTokens ?? 256;
     const profileEvery = options.profileEvery ?? 0;
+    const enableThinking = options.enableThinking ?? true;
 
     this.resetConversation();
-    const prompt = this.tokenizer.formatChat(messages);
+    const prompt = this.tokenizer.formatChat(messages, enableThinking);
     const promptIds = this.tokenizer.encode(prompt);
 
     const tPrefill0 = performance.now();
@@ -666,34 +828,21 @@ export class LlmEngine {
     for (let step = 0; step < maxNew; step++) {
       if (this.tokenizer.stopTokenIds.has(nextId)) break;
       generated.push(nextId);
-      const emitTrace: LlmTokenTrace =
-        step === 0
-          ? lastTrace
-          : await this.forwardToken(
-              nextId,
-              profileEvery > 0 && step % profileEvery === 0,
-            );
-      if (step === 0) {
-        options.onToken?.(emitTrace);
-        if (maxNew === 1) break;
-        const t2 = await this.forwardToken(
-          nextId,
-          profileEvery > 0 && 1 % profileEvery === 0,
-        );
-        nextId = t2.tokenId;
-        lastTrace = t2;
-        continue;
-      }
+      const trace = await this.forwardToken(
+        nextId,
+        profileEvery > 0 && (step === 0 || step % profileEvery === 0),
+      );
       options.onToken?.({
-        ...emitTrace,
-        tokenId: generated[generated.length - 1]!,
-        text: this.tokenizer.decodeToken(generated[generated.length - 1]!),
+        ...trace,
+        tokenId: nextId,
+        text: this.tokenizer.decodeToken(nextId),
       });
-      nextId = emitTrace.tokenId;
+      nextId = trace.tokenId;
     }
 
     const decMs = performance.now() - tDec0;
-    const decodeTokPerSec = generated.length > 0 ? (generated.length * 1000) / Math.max(decMs, 1) : 0;
+    const decodeTokPerSec =
+      generated.length > 0 ? (generated.length * 1000) / Math.max(decMs, 1) : 0;
 
     return {
       text: this.tokenizer.decode(generated),
@@ -704,6 +853,7 @@ export class LlmEngine {
   }
 
   dispose(): void {
+    this.tokenReadbackBuf.destroy();
     for (const b of this.allOwnedBufs) {
       this.ctx.bufferPool.release(b);
     }

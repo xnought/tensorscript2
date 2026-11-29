@@ -73,14 +73,22 @@ export async function initWebGPU(options: InitOptions = {}): Promise<RuntimeCont
       requiredFeatures.push("shader-f16");
     }
 
-    if (requiredFeatures.length > 0) {
+    const requiredLimits: Record<string, number> = {
+      maxBufferSize: adapter.limits.maxBufferSize,
+      maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+    };
+
+    try {
+      device = await adapter.requestDevice({
+        requiredFeatures: requiredFeatures.length > 0 ? requiredFeatures : undefined,
+        requiredLimits,
+      });
+    } catch {
       try {
-        device = await adapter.requestDevice({ requiredFeatures });
+        device = await adapter.requestDevice({ requiredLimits });
       } catch {
         device = await adapter.requestDevice();
       }
-    } else {
-      device = await adapter.requestDevice();
     }
   }
 

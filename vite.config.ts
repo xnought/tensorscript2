@@ -2,7 +2,7 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 
-/** Serve local cached GGUF models from `.cache/models/` at `/models/<filename>`. */
+/** Serve local cached GGUF models from `.cache/models/` at `/models/<filename>` with HTTP Range support. */
 function localModelsPlugin(): Plugin {
   const modelsDir = resolve(__dirname, ".cache/models");
   return {
@@ -20,9 +20,39 @@ function localModelsPlugin(): Plugin {
           return;
         }
         const stat = statSync(filePath);
+        const total = stat.size;
         res.setHeader("Content-Type", "application/octet-stream");
-        res.setHeader("Content-Length", String(stat.size));
+        res.setHeader("Accept-Ranges", "bytes");
         res.setHeader("Cache-Control", "public, max-age=3600");
+
+        if (req.method === "HEAD") {
+          res.setHeader("Content-Length", String(total));
+          res.statusCode = 200;
+          res.end();
+          return;
+        }
+
+        const rangeHeader = req.headers.range;
+        if (rangeHeader) {
+          const m = /bytes=(\d+)-(\d*)/.exec(rangeHeader);
+          if (m) {
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+            if (start >= total || start > end) {
+              res.statusCode = 416;
+              res.setHeader("Content-Range", `bytes */${total}`);
+              res.end();
+              return;
+            }
+            res.statusCode = 206;
+            res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+            res.setHeader("Content-Length", String(end - start + 1));
+            createReadStream(filePath, { start, end }).pipe(res);
+            return;
+          }
+        }
+
+        res.setHeader("Content-Length", String(total));
         createReadStream(filePath).pipe(res);
       });
     },

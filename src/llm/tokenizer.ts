@@ -86,7 +86,7 @@ export class GgufTokenizer {
   }
 
   /** Format chat messages using the model's exact instruct template. */
-  formatChat(messages: readonly ChatMessage[]): string {
+  formatChat(messages: readonly ChatMessage[], enableThinking = true): string {
     if (this.arch === "granitemoe") {
       let out = "";
       const hasSys = messages.length > 0 && messages[0]!.role === "system";
@@ -99,12 +99,14 @@ export class GgufTokenizer {
       out += `<|start_of_role|>assistant<|end_of_role|>`;
       return out;
     }
-    // Qwen3 ChatML format (skip empty thinking block for snappy chat)
+    // Qwen3 / Qwen3-MoE ChatML format with native <think> reasoning support
     let out = "";
     for (const m of messages) {
       out += `<|im_start|>${m.role}\n${m.content}<|im_end|>\n`;
     }
-    out += `<|im_start|>assistant\n<think>\n\n</think>\n\n`;
+    out += enableThinking
+      ? `<|im_start|>assistant\n`
+      : `<|im_start|>assistant\n<think>\n\n</think>\n\n`;
     return out;
   }
 
@@ -191,6 +193,11 @@ export class GgufTokenizer {
       if (this.stopTokenIds.has(id)) continue;
       const piece = this.vocab[id];
       if (!piece) continue;
+      if (piece === "<think>" || piece === "</think>") {
+        const raw = textEncoder.encode(piece);
+        for (let i = 0; i < raw.length; i++) byteChunks.push(raw[i]!);
+        continue;
+      }
       if (piece.startsWith("<|") && piece.endsWith("|>")) continue;
       for (const ch of piece) {
         const b = UNICODE_TO_BYTE.get(ch);
