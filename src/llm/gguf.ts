@@ -127,18 +127,43 @@ export async function createUrlGgufSource(url: string): Promise<GgufSource> {
   if (!len || !Number.isFinite(len)) {
     throw new Error(`Server did not return Content-Range or Content-Length for ${url}`);
   }
+  const fetchChunk = async (offset: number, length: number): Promise<Uint8Array> => {
+    const end = offset + length - 1;
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const res = await fetch(url, {
+          headers: { Range: `bytes=${offset}-${end}` },
+          cache: "no-store",
+        });
+        if (!res.ok && res.status !== 206) {
+          throw new Error(`HTTP ${res.status} reading range ${offset}-${end} of ${url}`);
+        }
+        return new Uint8Array(await res.arrayBuffer());
+      } catch (err) {
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  };
+
+  const MAX_CHUNK = 64 * 1024 * 1024; // 64 MiB max per Range request for cross-browser reliability
   return {
     byteLength: len,
     async readRange(offset: number, length: number): Promise<Uint8Array> {
-      const end = offset + length - 1;
-      const res = await fetch(url, {
-        headers: { Range: `bytes=${offset}-${end}` },
-        cache: "no-store",
-      });
-      if (!res.ok && res.status !== 206) {
-        throw new Error(`HTTP ${res.status} reading range ${offset}-${end} of ${url}`);
+      if (length <= MAX_CHUNK) {
+        return fetchChunk(offset, length);
       }
-      return new Uint8Array(await res.arrayBuffer());
+      const out = new Uint8Array(length);
+      let done = 0;
+      while (done < length) {
+        const chunkLen = Math.min(MAX_CHUNK, length - done);
+        const part = await fetchChunk(offset + done, chunkLen);
+        out.set(part, done);
+        done += part.byteLength;
+      }
+      return out;
     },
   };
 }

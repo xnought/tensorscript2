@@ -8,6 +8,9 @@ function localModelsPlugin(): Plugin {
   return {
     name: "local-gguf-models",
     configureServer(server) {
+      if (server.httpServer && "keepAliveTimeout" in server.httpServer) {
+        (server.httpServer as { keepAliveTimeout: number }).keepAliveTimeout = 60_000;
+      }
       server.middlewares.use("/models", (req, res, next) => {
         const clean = (req.url ?? "/").split("?")[0]!.replace(/^\/+/, "");
         if (!clean || clean.includes("..")) {
