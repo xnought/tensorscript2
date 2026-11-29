@@ -283,38 +283,6 @@
         font-size: 10px;
         color: var(--green-dim);
       }
-      .think-box {
-        margin-bottom: 8px;
-        border: 1px solid var(--border);
-        background: #030704;
-      }
-      .think-box summary {
-        cursor: pointer;
-        padding: 4px 8px;
-        font-size: 10px;
-        letter-spacing: 0.08em;
-        color: var(--green-dim);
-        background: #050c06;
-        user-select: none;
-      }
-      .think-box[open] summary {
-        border-bottom: 1px solid var(--border);
-        color: var(--green);
-      }
-      .think-body {
-        padding: 7px 9px;
-        font-size: 11.5px;
-        line-height: 1.45;
-        color: #7ea888;
-        white-space: pre-wrap;
-        word-break: break-word;
-        max-height: 220px;
-        overflow-y: auto;
-      }
-      .moe-grid.dense-128 .exp-cell {
-        height: 14px;
-        font-size: 8px;
-      }
       .cursor-blink {
         display: inline-block;
         width: 7px;
@@ -542,9 +510,7 @@
         <div class="controls">
           <select id="model-select" aria-label="Model">
             <option value="granite">GRANITE-3.1-1B-A400M (MOE 32x8 · 0.8 GB)</option>
-            <option value="qwen3moe">QWEN3-30B-A3B (MOE 128x8 THINK · 16.2 GB)</option>
           </select>
-          <button id="btn-think" class="primary" title="Toggle <think> reasoning trace for Qwen3-30B-A3B">THINK: ON</button>
           <button id="btn-clear">CLEAR</button>
         </div>
       </header>
@@ -558,8 +524,8 @@
           </div>
           <div class="presets">
             <button class="preset-btn" data-prompt="Explain how WebGPU works in two sentences.">EXPLAIN WEBGPU</button>
-            <button class="preset-btn" data-prompt="How many r's are in the word strawberry? Think step by step.">COUNT R'S (REASONING)</button>
             <button class="preset-btn" data-prompt="Compare Mixture-of-Experts models with dense transformers in three bullet points.">MOE VS DENSE</button>
+            <button class="preset-btn" data-prompt="Write a short haiku about GPU compute shaders.">GPU HAIKU</button>
             <button class="preset-btn" data-prompt="Write a clean TypeScript quicksort function.">QUICKSORT TS</button>
           </div>
           <div id="chat-log"></div>
@@ -567,7 +533,7 @@
             <input
               id="prompt-input"
               type="text"
-              placeholder="Ask Granite-3.1 MoE or Qwen3-0.6B running locally on your GPU..."
+              placeholder="Ask Granite-3.1 MoE running locally on your GPU..."
               autocomplete="off"
             />
             <button type="submit" class="primary" id="btn-send">SEND</button>

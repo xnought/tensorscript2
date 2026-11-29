@@ -1,16 +1,14 @@
 /**
- * TensorScript v2 — WebGPU MoE & Reasoning Mission Control Chat App.
- * Runs:
- *   - IBM Granite-3.1-1B-A400M (32-expert Top-8 MoE, Q4_0, ~0.8 GB)
- *   - Qwen3-30B-A3B (128-expert Top-8 MoE Reasoning, Q4_0, ~16.2 GB streamed tensor-by-tensor!)
- * 100% locally on WebGPU with live hardware timestamp-query stage traces, MoE expert routing & <think> traces.
+ * TensorScript v2 — WebGPU MoE Mission Control Chat App.
+ * Runs IBM Granite-3.1-1B-A400M (32-expert Top-8 MoE, Q4_0, ~0.8 GiB VRAM)
+ * 100% locally on WebGPU with live hardware timestamp-query stage traces & MoE expert routing.
  */
 import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 import { createUrlGgufSource } from "../src/llm/gguf.js";
 import { LlmEngine, type LlmKernelEntry, type LlmTokenTrace } from "../src/llm/engine.js";
 import type { ChatMessage } from "../src/llm/tokenizer.js";
 
-type ModelId = "granite" | "qwen3moe";
+type ModelId = "granite";
 
 interface ModelSpec {
   readonly id: ModelId;
@@ -27,13 +25,6 @@ const MODELS: Record<ModelId, ModelSpec> = {
     remoteUrl:
       "https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF/resolve/main/granite-3.1-1b-a400m-instruct-Q4_0.gguf",
   },
-  qwen3moe: {
-    id: "qwen3moe",
-    label: "QWEN3-30B-A3B (MOE 128x8 THINK)",
-    localUrl: "/models/Qwen3-30B-A3B-Q4_0.gguf",
-    remoteUrl:
-      "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q4_0.gguf",
-  },
 };
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -45,7 +36,6 @@ const bootMsg = $<HTMLSpanElement>("boot-msg");
 const bootModelTag = $<HTMLSpanElement>("boot-model-tag");
 
 const modelSelect = $<HTMLSelectElement>("model-select");
-const btnThink = $<HTMLButtonElement>("btn-think");
 const btnClear = $<HTMLButtonElement>("btn-clear");
 const chatLog = $<HTMLDivElement>("chat-log");
 const chatForm = $<HTMLFormElement>("chat-form");
@@ -88,7 +78,6 @@ let kernels: LlmKernelEntry[] = [];
 let history: ChatMessage[] = [];
 let generating = false;
 let stopRequested = false;
-let enableThinking = true;
 
 function initLedBar(id: string): HTMLDivElement[] {
   const el = $<HTMLDivElement>(id);
@@ -147,7 +136,7 @@ function highlightWGSL(src: string): string {
 function renderMoeGrid(numExperts: number, active?: readonly number[]): void {
   const activeSet = new Set(active ?? []);
   const topK = engine?.config.topK ?? 8;
-  const pct = numExperts > 0 ? ((topK / numExperts) * 100).toFixed(numExperts >= 100 ? 2 : 0) : "100";
+  const pct = numExperts > 0 ? Math.round((topK / numExperts) * 100) : 100;
   moeTitle.textContent = `MOE EXPERT ROUTER (LAYER ${engine?.config.numLayers ?? 24} · ${numExperts} EXPERTS)`;
   moeSparsity.textContent = `${topK} / ${numExperts} ACTIVE (${pct}%)`;
   moeGrid.classList.toggle("dense-128", numExperts > 32);
@@ -157,7 +146,7 @@ function renderMoeGrid(numExperts: number, active?: readonly number[]): void {
     for (let i = 0; i < numExperts; i++) {
       const c = document.createElement("div");
       c.className = "exp-cell";
-      c.textContent = numExperts >= 100 ? String(i) : String(i).padStart(2, "0");
+      c.textContent = String(i).padStart(2, "0");
       moeGrid.appendChild(c);
     }
   }
@@ -199,7 +188,7 @@ function renderKernelInspector(): void {
 function updateStagesUI(trace: LlmTokenTrace): void {
   if (trace.gpuMs !== null) {
     mGpu.textContent = trace.gpuMs.toFixed(2);
-    setLeds(ledGpu, Math.min(1, 15 / Math.max(trace.gpuMs, 1)));
+    setLeds(ledGpu, Math.min(1, 10 / Math.max(trace.gpuMs, 1)));
   }
   if (trace.stages) {
     const { attnProjMs, attnKvMs, ffnOrMoeMs, lmHeadMs } = trace.stages;
@@ -218,25 +207,6 @@ function updateStagesUI(trace: LlmTokenTrace): void {
   }
 }
 
-/** Split raw model output into optional `<think>...</think>` reasoning trace and final answer. */
-function splitThinking(raw: string): { think: string | null; answer: string; thinkingDone: boolean } {
-  const start = raw.indexOf("<think>");
-  if (start === -1) return { think: null, answer: raw, thinkingDone: true };
-  const end = raw.indexOf("</think>", start + 7);
-  if (end === -1) {
-    return {
-      think: raw.slice(start + 7).replace(/^\n+/, ""),
-      answer: "",
-      thinkingDone: false,
-    };
-  }
-  return {
-    think: raw.slice(start + 7, end).trim(),
-    answer: raw.slice(end + 8).replace(/^\n+/, ""),
-    thinkingDone: true,
-  };
-}
-
 async function openModelSource(spec: ModelSpec) {
   try {
     return await createUrlGgufSource(spec.localUrl);
@@ -249,20 +219,14 @@ async function openModelSource(spec: ModelSpec) {
 
 async function loadModel(modelId: ModelId): Promise<void> {
   modelSelect.value = modelId;
-  const url = new URL(window.location.href);
-  if (url.searchParams.get("model") !== modelId) {
-    url.searchParams.set("model", modelId);
-    window.history.replaceState(null, "", url.toString());
-  }
   const spec = MODELS[modelId];
   bootModelTag.textContent = spec.label;
   bootScreen.classList.remove("boot-hidden", "boot-exit");
   for (let i = 0; i < 4; i++) setBootStep(i, "wait", "WAIT");
 
   try {
-    // 1. WebGPU init
     setBootStep(0, "active", "INIT");
-    setBootProgress(3, "INITIALIZING WEBGPU ADAPTER...");
+    setBootProgress(5, "INITIALIZING WEBGPU ADAPTER...");
     if (!ctx) {
       ctx = await initWebGPU({ enableTimestamps: true });
     }
@@ -270,29 +234,25 @@ async function loadModel(modelId: ModelId): Promise<void> {
     gpuTsBadge.textContent = ctx.hasTimestampQuery ? "TIMESTAMP QUERY: ACTIVE" : "TIMESTAMP QUERY: UNAVAILABLE";
     setBootStep(0, "done", "OK");
 
-    // Dispose old model first to immediately free GPU VRAM before streaming the next model!
     if (engine) {
       engine.dispose();
       engine = null;
     }
 
-    // 2. Open Range-streaming GGUF source (0 full-file RAM buffer!)
     setBootStep(1, "active", "CONNECT");
-    setBootProgress(6, `OPENING RANGE STREAM FOR ${spec.label}...`);
+    setBootProgress(10, `OPENING RANGE STREAM FOR ${spec.label}...`);
     const source = await openModelSource(spec);
     const fileGiB = (source.byteLength / 1073741824).toFixed(2);
     setBootStep(1, "done", `${fileGiB} GiB`);
 
-    // 3. Stream tensor-by-tensor directly into WebGPU with f16-packed scales!
     setBootStep(2, "active", "STREAMING");
     engine = await LlmEngine.fromGgufSource(source, ctx, 1024, (pct, msg) => {
-      setBootProgress(8 + pct * 0.86, msg);
+      setBootProgress(12 + pct * 0.82, msg);
       setBootStep(2, "active", `${Math.round(pct)}%`);
     });
     const vramGiB = (engine.vramBytes / 1073741824).toFixed(2);
     setBootStep(2, "done", `${vramGiB} GiB VRAM`);
 
-    // 4. Warmup 1 token + capture initial GPU trace
     setBootStep(3, "active", "WARMUP");
     setBootProgress(96, "WARMING UP WGSL COMPUTE PIPELINES...");
     const warmTrace = await engine.forwardToken(1, ctx.hasTimestampQuery);
@@ -300,17 +260,10 @@ async function loadModel(modelId: ModelId): Promise<void> {
     setBootStep(3, "done", warmTrace.gpuMs ? `${warmTrace.gpuMs.toFixed(1)} MS` : "READY");
     setBootProgress(100, "ENGINE ONLINE");
 
-    // Update UI
     const c = engine.config;
     modelSpecEl.textContent =
       `${c.numLayers}L · D=${c.dim} · ${c.numExperts} EXP TOP-${c.topK} · ${vramGiB} GiB VRAM · ${engine.dispatchesPerToken} DISPATCHES/TOK`;
     stFfnLabel.textContent = "MOE FFN";
-    btnThink.disabled = !c.supportsThinking;
-    btnThink.textContent = c.supportsThinking
-      ? enableThinking
-        ? "THINK: ON"
-        : "THINK: OFF"
-      : "THINK: N/A";
     renderMoeGrid(c.numExperts, warmTrace.activeExperts);
     updateStagesUI(warmTrace);
     renderKernelInspector();
@@ -338,58 +291,28 @@ function appendSystemNotice(text: string): void {
   chatLog.appendChild(div);
 }
 
-interface AssistantMsgNodes {
-  thinkDetails: HTMLDetailsElement;
-  thinkSummary: HTMLElement;
-  thinkBody: HTMLDivElement;
-  answerBody: HTMLDivElement;
+function appendMessage(role: "user" | "assistant", text: string): {
+  body: HTMLDivElement;
   stats: HTMLDivElement;
-}
-
-function appendUserMessage(text: string): void {
+} {
   const wrap = document.createElement("div");
-  wrap.className = "msg user";
-  wrap.innerHTML = `<div class="msg-head"><span class="msg-role">USER</span><span>${new Date().toLocaleTimeString()}</span></div>`;
+  wrap.className = `msg ${role}`;
+  const head = document.createElement("div");
+  head.className = "msg-head";
+  head.innerHTML = `<span class="msg-role">${role === "user" ? "USER" : (engine?.config.name ?? "ASSISTANT").toUpperCase()}</span><span>${new Date().toLocaleTimeString()}</span>`;
   const body = document.createElement("div");
   body.className = "msg-body";
   body.textContent = text;
-  wrap.appendChild(body);
-  chatLog.appendChild(wrap);
-  chatLog.scrollTop = chatLog.scrollHeight;
-}
-
-function appendAssistantMessage(): AssistantMsgNodes {
-  const wrap = document.createElement("div");
-  wrap.className = "msg assistant";
-  const head = document.createElement("div");
-  head.className = "msg-head";
-  head.innerHTML = `<span class="msg-role">${(engine?.config.name ?? "ASSISTANT").toUpperCase()}</span><span>${new Date().toLocaleTimeString()}</span>`;
-
-  const thinkDetails = document.createElement("details");
-  thinkDetails.className = "think-box";
-  thinkDetails.open = true;
-  thinkDetails.style.display = "none";
-  const thinkSummary = document.createElement("summary");
-  thinkSummary.textContent = "REASONING TRACE (<think>)";
-  const thinkBody = document.createElement("div");
-  thinkBody.className = "think-body";
-  thinkDetails.appendChild(thinkSummary);
-  thinkDetails.appendChild(thinkBody);
-
-  const answerBody = document.createElement("div");
-  answerBody.className = "msg-body";
-
   const stats = document.createElement("div");
   stats.className = "msg-stats";
   stats.style.display = "none";
 
   wrap.appendChild(head);
-  wrap.appendChild(thinkDetails);
-  wrap.appendChild(answerBody);
+  wrap.appendChild(body);
   wrap.appendChild(stats);
   chatLog.appendChild(wrap);
   chatLog.scrollTop = chatLog.scrollHeight;
-  return { thinkDetails, thinkSummary, thinkBody, answerBody, stats };
+  return { body, stats };
 }
 
 async function sendPrompt(prompt: string): Promise<void> {
@@ -399,19 +322,17 @@ async function sendPrompt(prompt: string): Promise<void> {
   btnSend.disabled = true;
   btnStop.disabled = false;
   modelSelect.disabled = true;
-  btnThink.disabled = true;
 
   history.push({ role: "user", content: prompt.trim() });
-  appendUserMessage(prompt.trim());
-  const nodes = appendAssistantMessage();
+  appendMessage("user", prompt.trim());
+  const { body, stats } = appendMessage("assistant", "");
   const cursor = document.createElement("span");
   cursor.className = "cursor-blink";
-  nodes.answerBody.appendChild(cursor);
+  body.appendChild(cursor);
 
   try {
     engine.resetConversation();
-    const useThink = engine.config.supportsThinking && enableThinking;
-    const formatted = engine.tokenizer.formatChat(history, useThink);
+    const formatted = engine.tokenizer.formatChat(history);
     const promptIds = engine.tokenizer.encode(formatted);
 
     const tPrefill0 = performance.now();
@@ -421,34 +342,14 @@ async function sendPrompt(prompt: string): Promise<void> {
     }
     const prefillMs = performance.now() - tPrefill0;
     mPrefill.textContent = String(Math.round(prefillMs));
-    setLeds(ledPrefill, Math.min(1, 500 / Math.max(prefillMs, 1)));
+    setLeds(ledPrefill, Math.min(1, 300 / Math.max(prefillMs, 1)));
 
     const generatedIds: number[] = [];
-    const maxNew = useThink ? 512 : 256;
+    const maxNew = 256;
     let nextId = lastTrace.tokenId;
     const tDec0 = performance.now();
     let lastGpuMs = 0;
     let lastUiUpdate = tDec0;
-
-    const renderDecoded = (raw: string, streaming: boolean) => {
-      const { think, answer, thinkingDone } = splitThinking(raw);
-      if (think !== null) {
-        nodes.thinkDetails.style.display = "block";
-        nodes.thinkSummary.textContent = thinkingDone
-          ? `REASONING TRACE (${think.length} CHARS · CLICK TO TOGGLE)`
-          : `REASONING TRACE (THINKING...)`;
-        nodes.thinkBody.textContent = think;
-        if (streaming && !thinkingDone) {
-          nodes.thinkBody.appendChild(cursor);
-          nodes.thinkBody.scrollTop = nodes.thinkBody.scrollHeight;
-        }
-      }
-      nodes.answerBody.textContent = answer;
-      if (streaming && thinkingDone) {
-        nodes.answerBody.appendChild(cursor);
-      }
-      chatLog.scrollTop = chatLog.scrollHeight;
-    };
 
     for (let step = 0; step < maxNew; step++) {
       if (stopRequested || engine.tokenizer.stopTokenIds.has(nextId)) break;
@@ -456,11 +357,13 @@ async function sendPrompt(prompt: string): Promise<void> {
 
       const now = performance.now();
       if (step === 0 || now - lastUiUpdate >= 24) {
-        renderDecoded(engine.tokenizer.decode(generatedIds), true);
+        body.textContent = engine.tokenizer.decode(generatedIds);
+        body.appendChild(cursor);
+        chatLog.scrollTop = chatLog.scrollHeight;
         const decElapsed = Math.max(now - tDec0, 1);
         const tps = (generatedIds.length * 1000) / decElapsed;
         mTps.textContent = tps.toFixed(1);
-        setLeds(ledTps, tps / 150);
+        setLeds(ledTps, tps / 250);
         mPos.textContent = String(engine.seqPos);
         setLeds(ledPos, engine.seqPos / engine.config.maxSeq);
         lastUiUpdate = now;
@@ -476,30 +379,28 @@ async function sendPrompt(prompt: string): Promise<void> {
     }
 
     cursor.remove();
-    const rawFinal = engine.tokenizer.decode(generatedIds);
-    renderDecoded(rawFinal, false);
-    const { answer } = splitThinking(rawFinal);
-    history.push({ role: "assistant", content: answer || rawFinal });
+    const finalText = engine.tokenizer.decode(generatedIds);
+    body.textContent = finalText;
+    history.push({ role: "assistant", content: finalText });
 
     const totalDecMs = Math.max(performance.now() - tDec0, 1);
     const finalTps = (generatedIds.length * 1000) / totalDecMs;
     mTps.textContent = finalTps.toFixed(1);
-    setLeds(ledTps, finalTps / 150);
+    setLeds(ledTps, finalTps / 250);
 
-    nodes.stats.style.display = "block";
-    nodes.stats.textContent =
+    stats.style.display = "block";
+    stats.textContent =
       `${generatedIds.length} TOKENS · ${finalTps.toFixed(1)} TOK/S · ` +
       `${lastGpuMs > 0 ? `${lastGpuMs.toFixed(2)} MS GPU/TOK · ` : ""}` +
       `PREFILL ${Math.round(prefillMs)} MS (${promptIds.length} PROMPT TOK)`;
   } catch (err) {
     cursor.remove();
-    nodes.answerBody.textContent = `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+    body.textContent = `ERROR: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
     generating = false;
     btnSend.disabled = false;
     btnStop.disabled = true;
     modelSelect.disabled = false;
-    btnThink.disabled = !(engine?.config.supportsThinking ?? false);
     promptInput.focus();
   }
 }
@@ -513,13 +414,6 @@ chatForm.addEventListener("submit", (e) => {
 
 btnStop.addEventListener("click", () => {
   stopRequested = true;
-});
-
-btnThink.addEventListener("click", () => {
-  if (!engine?.config.supportsThinking) return;
-  enableThinking = !enableThinking;
-  btnThink.textContent = enableThinking ? "THINK: ON" : "THINK: OFF";
-  btnThink.classList.toggle("primary", enableThinking);
 });
 
 btnClear.addEventListener("click", () => {
@@ -544,14 +438,9 @@ document.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
   });
 });
 
-// Expose debug handle for Playwright verification
 (window as unknown as Record<string, unknown>).__tsv2Chat = {
   sendPrompt,
   loadModel,
-  setThinking: (v: boolean) => {
-    enableThinking = v;
-    btnThink.textContent = v ? "THINK: ON" : "THINK: OFF";
-  },
   getStats: () => ({
     model: engine?.config.name ?? null,
     arch: engine?.config.arch ?? null,
@@ -566,6 +455,4 @@ document.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
   }),
 };
 
-const initialParam = new URLSearchParams(window.location.search).get("model");
-const initialModel: ModelId = initialParam === "qwen3moe" || initialParam === "qwen" ? "qwen3moe" : "granite";
-void loadModel(initialModel);
+void loadModel("granite");
