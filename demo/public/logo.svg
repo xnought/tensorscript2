@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40" shape-rendering="crispEdges">
+  <!-- Layer 2 (back tensor slice) -->
+  <g transform="translate(10,10)">
+    <rect x="0" y="0" width="28" height="28" fill="#030805" stroke="#173820" stroke-width="1" />
+    <rect x="3" y="3" width="6" height="6" fill="#1e542e" />
+    <rect x="11" y="3" width="6" height="6" fill="#1e542e" />
+    <rect x="19" y="3" width="6" height="6" fill="#1e542e" />
+    <rect x="3" y="11" width="6" height="6" fill="#0d2113" />
+    <rect x="11" y="11" width="6" height="6" fill="#1e542e" />
+    <rect x="19" y="11" width="6" height="6" fill="#0d2113" />
+    <rect x="3" y="19" width="6" height="6" fill="#0d2113" />
+    <rect x="11" y="19" width="6" height="6" fill="#1e542e" />
+    <rect x="19" y="19" width="6" height="6" fill="#0d2113" />
+  </g>
+
+  <!-- Layer 1 (mid tensor slice) -->
+  <g transform="translate(5,5)">
+    <rect x="0" y="0" width="28" height="28" fill="#040a06" stroke="#286339" stroke-width="1" />
+    <rect x="3" y="3" width="6" height="6" fill="#359952" />
+    <rect x="11" y="3" width="6" height="6" fill="#359952" />
+    <rect x="19" y="3" width="6" height="6" fill="#359952" />
+    <rect x="3" y="11" width="6" height="6" fill="#122b19" />
+    <rect x="11" y="11" width="6" height="6" fill="#359952" />
+    <rect x="19" y="11" width="6" height="6" fill="#122b19" />
+    <rect x="3" y="19" width="6" height="6" fill="#122b19" />
+    <rect x="11" y="19" width="6" height="6" fill="#359952" />
+    <rect x="19" y="19" width="6" height="6" fill="#122b19" />
+  </g>
+
+  <!-- Layer 0 (front tensor slice) -->
+  <g transform="translate(1,1)">
+    <rect x="0" y="0" width="28" height="28" fill="#050d07" stroke="#45995c" stroke-width="1" />
+    <!-- Non-T matrix cells -->
+    <g fill="#122b1a" stroke="#275435" stroke-width="1">
+      <rect x="3" y="11" width="6" height="6" />
+      <rect x="19" y="11" width="6" height="6" />
+      <rect x="3" y="19" width="6" height="6" />
+      <rect x="19" y="19" width="6" height="6" />
+    </g>
+    <!-- T tensor cells -->
+    <g fill="#7ee787">
+      <rect x="3" y="3" width="6" height="6" />
+      <rect x="11" y="3" width="6" height="6" />
+      <rect x="19" y="3" width="6" height="6" />
+      <rect x="11" y="11" width="6" height="6" />
+      <rect x="11" y="19" width="6" height="6" />
+    </g>
+    <!-- Subtle crisp phosphor top-edge highlight on T cells -->
+    <g fill="#c6fce0">
+      <rect x="3" y="3" width="6" height="1" />
+      <rect x="11" y="3" width="6" height="1" />
+      <rect x="19" y="3" width="6" height="1" />
+      <rect x="11" y="11" width="6" height="1" />
+      <rect x="11" y="19" width="6" height="1" />
+    </g>
+  </g>
+</svg>

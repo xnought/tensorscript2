@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-demo/
+screenshots/
+benchmarks/results/
+.cache/
+.DS_Store

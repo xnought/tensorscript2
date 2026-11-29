@@ -1,0 +1,1640 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TENSORSCRIPT_V2 // 3DGS MISSION CONTROL</title>
+    <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #020403;
+        --bg-panel: #060a07;
+        --bg-inset: #030604;
+        --bg-hover: #0d1a10;
+        --border: #17331e;
+        --border-strong: #275933;
+        --green: #7ee787;
+        --green-bright: #a7f3d0;
+        --green-mid: #34a853;
+        --green-dim: #4c7557;
+        --text: #d6f5dc;
+        --text-dim: #5d8768;
+        --err: #ff5555;
+      }
+
+      * {
+        box-sizing: border-box;
+        border-radius: 0;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.22) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.22) 1px, transparent 1px);
+        background-size: 24px 24px;
+        color: var(--text);
+        font-family: "Share Tech Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 13px;
+        font-variant-numeric: tabular-nums;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .shell {
+        max-width: 1380px;
+        margin: 0 auto;
+        padding: 14px 18px 24px;
+      }
+
+      /* ── Hardware Boot Sequence Overlay ── */
+      #boot-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.24) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.24) 1px, transparent 1px);
+        background-size: 24px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        opacity: 1;
+        transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1), transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      #boot-screen.boot-exit {
+        opacity: 0;
+        transform: scale(1.015);
+        pointer-events: none;
+      }
+
+      #boot-screen.boot-hidden {
+        display: none;
+      }
+
+      .boot-frame {
+        width: 100%;
+        max-width: 560px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+        animation: bootFrameIn 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+
+      @keyframes bootFrameIn {
+        from { opacity: 0; transform: translateY(8px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+
+      .boot-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 14px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .boot-brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .boot-logo {
+        width: 38px;
+        height: 38px;
+        display: block;
+        flex-shrink: 0;
+      }
+
+      .boot-title {
+        font-family: "VT323", "Share Tech Mono", monospace;
+        font-size: 22px;
+        line-height: 1;
+        letter-spacing: 0.08em;
+        color: var(--green);
+      }
+
+      .boot-sub {
+        font-size: 10px;
+        color: var(--text-dim);
+        letter-spacing: 0.1em;
+        margin-top: 2px;
+      }
+
+      .boot-badge {
+        font-size: 10px;
+        padding: 2px 6px;
+        border: 1px solid var(--border-strong);
+        color: var(--green);
+        letter-spacing: 0.1em;
+      }
+
+      .boot-badge.done {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      .boot-steps {
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .boot-row {
+        display: grid;
+        grid-template-columns: 34px 136px 1fr auto;
+        align-items: center;
+        gap: 8px;
+        font-size: 11px;
+        color: var(--text-dim);
+        letter-spacing: 0.04em;
+        transition: color 120ms linear;
+      }
+
+      .boot-row.active {
+        color: var(--text);
+      }
+
+      .boot-row.done {
+        color: var(--text);
+      }
+
+      .boot-row.error {
+        color: var(--err);
+      }
+
+      .boot-idx {
+        color: var(--text-dim);
+      }
+
+      .boot-row.active .boot-idx,
+      .boot-row.done .boot-idx {
+        color: var(--green);
+      }
+
+      .boot-detail {
+        color: var(--text-dim);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .boot-row.done .boot-detail {
+        color: var(--green-bright);
+      }
+
+      .boot-state {
+        font-size: 10px;
+        letter-spacing: 0.08em;
+        min-width: 54px;
+        text-align: right;
+      }
+
+      .boot-row.active .boot-state {
+        color: var(--green);
+      }
+
+      .boot-row.done .boot-state {
+        color: var(--green);
+        font-weight: 700;
+      }
+
+      .boot-progress-wrap {
+        padding: 10px 14px 12px;
+        background: var(--bg-inset);
+        border-top: 1px solid var(--border);
+      }
+
+      .boot-progress-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+        margin-bottom: 6px;
+      }
+
+      #boot-pct {
+        color: var(--green);
+      }
+
+      .boot-bar-track {
+        height: 8px;
+        background: #020503;
+        border: 1px solid var(--border-strong);
+        position: relative;
+        overflow: hidden;
+      }
+
+      #boot-bar-fill {
+        height: 100%;
+        width: 4%;
+        background: repeating-linear-gradient(
+          to right,
+          var(--green) 0px,
+          var(--green) 8px,
+          #041007 8px,
+          #041007 10px
+        );
+        transition: width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      /* ── Staggered Mission Control Materialization ── */
+      .anim-tier {
+        opacity: 0;
+        transform: translateY(8px);
+        transition:
+          opacity 280ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      body.boot-ready .anim-tier {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      body.boot-ready .tier-1 { transition-delay: 0ms; }
+      body.boot-ready .tier-2 { transition-delay: 55ms; }
+      body.boot-ready .tier-3 { transition-delay: 110ms; }
+      body.boot-ready .tier-4 { transition-delay: 165ms; }
+      body.boot-ready .tier-5 { transition-delay: 220ms; }
+
+      .kernel-view.active {
+        display: block;
+        animation: kviewIn 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+
+      @keyframes kviewIn {
+        from { opacity: 0; transform: translateY(4px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+
+      button, select, .dag-node, .photo-card, .wgsl-item {
+        transition: border-color 110ms linear, background-color 110ms linear, color 110ms linear;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        #boot-screen, .boot-frame, .anim-tier, #boot-bar-fill, .kernel-view.active {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+
+      /* ── Top Mission Control Bar ── */
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding: 10px 14px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border);
+        border-bottom: none;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .brand-logo {
+        display: block;
+        width: 36px;
+        height: 36px;
+        flex-shrink: 0;
+      }
+
+      h1 {
+        margin: 0;
+        font-family: "VT323", "Share Tech Mono", monospace;
+        font-size: 22px;
+        line-height: 1;
+        font-weight: 400;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--green);
+      }
+
+      .brand-sub {
+        font-size: 11px;
+        color: var(--text-dim);
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+      }
+
+      #status {
+        font-size: 11px;
+        color: var(--green);
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+
+      /* ── Command Strip ── */
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        padding: 8px 14px;
+        margin-bottom: 12px;
+        font-size: 11px;
+      }
+
+      .ctrl-sep {
+        width: 1px;
+        height: 18px;
+        background: var(--border);
+        margin: 0 4px;
+      }
+
+      button, select {
+        background: var(--bg-panel);
+        color: var(--text);
+        border: 1px solid var(--border-strong);
+        padding: 5px 10px;
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        cursor: pointer;
+        outline: none;
+      }
+
+      button:hover, select:hover {
+        background: var(--bg-hover);
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+
+      button.primary {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      button.primary:hover {
+        background: var(--green-bright);
+        border-color: var(--green-bright);
+        color: #020804;
+      }
+
+      button.active {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      .ctrl-field {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--text-dim);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+
+      .ctrl-field select {
+        -webkit-appearance: none;
+        appearance: none;
+        padding: 5px 24px 5px 9px;
+        color: var(--green);
+        background-color: var(--bg-panel);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='5' viewBox='0 0 7 5' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h7v1H6v1H5v1H4v1H3V3H2V2H1V1H0z' fill='%237ee787'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 8px center;
+        background-size: 7px 5px;
+      }
+
+      .ctrl-field select option {
+        background: #060a07;
+        color: #d6f5dc;
+      }
+
+      .slider-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--text-dim);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+
+      #lr-val {
+        color: var(--green);
+        font-weight: 600;
+        min-width: 38px;
+        display: inline-block;
+      }
+
+      input[type="range"] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 110px;
+        height: 2px;
+        background: var(--border-strong);
+        outline: none;
+        cursor: pointer;
+      }
+
+      input[type="range"]::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 8px;
+        height: 14px;
+        background: var(--green);
+        border: 1px solid #020804;
+        cursor: pointer;
+      }
+
+      input[type="range"]::-moz-range-thumb {
+        width: 8px;
+        height: 14px;
+        background: var(--green);
+        border: 1px solid #020804;
+        border-radius: 0;
+        cursor: pointer;
+      }
+
+      /* ── Primary 3-Monitor Array ── */
+      .stage {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 0;
+        border: 1px solid var(--border);
+        margin-bottom: 12px;
+        background: var(--bg-panel);
+      }
+
+      .panel {
+        background: var(--bg-panel);
+        border-right: 1px solid var(--border);
+        padding: 0;
+        position: relative;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .panel:last-child {
+        border-right: none;
+      }
+
+      .panel-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+        min-height: 30px;
+      }
+
+      .panel-title {
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--green);
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .panel-title .dim {
+        color: var(--text-dim);
+        font-weight: 400;
+      }
+
+      .panel-actions {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        flex-shrink: 0;
+      }
+
+      .icon-btn {
+        background: var(--bg-panel);
+        color: var(--text-dim);
+        border: 1px solid var(--border);
+        padding: 2px 6px;
+        font-size: 10px;
+        line-height: 1.3;
+        letter-spacing: 0.04em;
+        cursor: pointer;
+      }
+
+      .icon-btn:hover {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+      }
+
+      .canvas-wrap {
+        padding: 8px;
+        background: #010302;
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      canvas {
+        width: 100%;
+        height: auto;
+        border: 1px solid var(--border);
+        display: block;
+        background: #000;
+      }
+
+      #canvas-pred {
+        cursor: grab;
+      }
+
+      #canvas-pred:active {
+        cursor: grabbing;
+      }
+
+      .panel:fullscreen,
+      .panel.expanded {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        border: none;
+        background: #010302;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .panel:fullscreen .canvas-wrap,
+      .panel.expanded .canvas-wrap {
+        flex: 1;
+        min-height: 0;
+        padding: 12px;
+      }
+
+      .panel:fullscreen canvas,
+      .panel.expanded canvas {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        border: 1px solid var(--border-strong);
+      }
+
+      /* ── Telemetry + Oscilloscope Row ── */
+      .hud-row {
+        display: grid;
+        grid-template-columns: 1.15fr 1fr;
+        gap: 0;
+        border: 1px solid var(--border);
+        margin-bottom: 12px;
+        background: var(--bg-panel);
+      }
+
+      .telemetry-pane {
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+      }
+
+      .pane-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 6px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .pane-meta {
+        font-size: 10px;
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      #metrics {
+        background: var(--bg-panel);
+        color: var(--text);
+        padding: 0;
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+      }
+
+      .inst-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        border-bottom: 1px solid var(--border);
+        flex: 1;
+      }
+
+      .inst-cell {
+        padding: 8px 10px 9px;
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 6px;
+        background: #030704;
+      }
+
+      .inst-cell:last-child {
+        border-right: none;
+      }
+
+      .inst-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        font-size: 9px;
+        color: var(--text-dim);
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+
+      .inst-sub {
+        color: var(--green-dim);
+      }
+
+      .inst-val {
+        font-family: "VT323", "Share Tech Mono", monospace;
+        font-size: 27px;
+        line-height: 0.92;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+
+      .inst-val .unit {
+        font-family: "Share Tech Mono", monospace;
+        font-size: 10px;
+        color: var(--text-dim);
+        margin-left: 3px;
+      }
+
+      .led-meter {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 2px;
+        height: 8px;
+      }
+
+      .led-seg {
+        background: #0a1a0e;
+        border: 1px solid #132b19;
+      }
+
+      .led-seg.on {
+        background: var(--green);
+        border-color: var(--green);
+      }
+
+      .led-seg.on.hi {
+        background: var(--green-bright);
+        border-color: var(--green-bright);
+      }
+
+      .annun-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 6px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .lamps {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .lamp {
+        font-size: 9px;
+        padding: 2px 6px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+        background: #020503;
+        letter-spacing: 0.08em;
+      }
+
+      .lamp.lit {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      .step-counter {
+        font-size: 10px;
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+      }
+
+      .step-counter strong {
+        color: var(--green);
+        font-weight: 600;
+      }
+
+      .spec-bus {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        background: var(--bg-panel);
+      }
+
+      .spec-item {
+        padding: 5px 8px;
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+
+      .spec-item:last-child {
+        border-right: none;
+      }
+
+      .spec-k {
+        font-size: 8px;
+        color: var(--text-dim);
+        letter-spacing: 0.1em;
+      }
+
+      .spec-v {
+        font-size: 11px;
+        color: var(--text);
+        letter-spacing: 0.03em;
+      }
+
+      .chart-box {
+        display: flex;
+        flex-direction: column;
+        background: var(--bg-panel);
+      }
+
+      .chart-wrap {
+        padding: 8px 10px;
+        background: #020503;
+        flex: 1;
+        display: flex;
+        align-items: stretch;
+        position: relative;
+      }
+
+      .chart-axis {
+        position: absolute;
+        left: 16px;
+        font-size: 10px;
+        color: var(--text-dim);
+        letter-spacing: 0.04em;
+        pointer-events: none;
+        background: rgba(1, 3, 2, 0.78);
+        padding: 0 3px;
+      }
+
+      #loss-max-label {
+        top: 13px;
+        color: var(--green);
+      }
+
+      .chart-axis-min {
+        bottom: 13px;
+      }
+
+      #loss-svg {
+        width: 100%;
+        height: 118px;
+        display: block;
+        border: 1px solid var(--border);
+        background: #010302;
+      }
+
+      /* ── Lower Split Row: Camera Array + Compiler Workbench ── */
+      .lower-row {
+        display: grid;
+        grid-template-columns: 0.88fr 1.42fr;
+        gap: 0;
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+      }
+
+      /* ── Captured Camera Array ── */
+      .gallery-panel {
+        background: var(--bg-panel);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .gallery-hint {
+        font-size: 9px;
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      .photo-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 5px;
+        padding: 8px;
+        max-height: 318px;
+        overflow-y: auto;
+        background: var(--bg-inset);
+        flex: 1;
+        align-content: start;
+      }
+
+      .photo-grid::-webkit-scrollbar {
+        width: 6px;
+      }
+
+      .photo-grid::-webkit-scrollbar-track {
+        background: var(--bg-inset);
+      }
+
+      .photo-grid::-webkit-scrollbar-thumb {
+        background: var(--border-strong);
+      }
+
+      .photo-card {
+        background: #020503;
+        border: 1px solid var(--border);
+        padding: 3px;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .photo-card:hover {
+        border-color: var(--green);
+      }
+
+      .photo-card.active-train {
+        border-color: var(--green-mid);
+      }
+
+      .photo-card.active-train .photo-label {
+        color: var(--green);
+      }
+
+      .photo-card.selected-view {
+        border-color: var(--green);
+      }
+
+      .photo-card.selected-view .photo-label {
+        background: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      .photo-card img {
+        width: 100%;
+        aspect-ratio: 3 / 2;
+        object-fit: cover;
+        display: block;
+        border: none;
+      }
+
+      .photo-label {
+        font-size: 9px;
+        color: var(--text-dim);
+        margin-top: 3px;
+        padding: 1px 3px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* ── Compiler & Kernel Pipeline Workbench ── */
+      .kernel-panel {
+        background: var(--bg-panel);
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .kernel-bar-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .tab-group {
+        display: inline-flex;
+        gap: 0;
+      }
+
+      .tab-btn {
+        background: var(--bg-panel);
+        color: var(--text-dim);
+        border: 1px solid var(--border-strong);
+        border-right: none;
+        padding: 2px 7px;
+        font-size: 9.5px;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        cursor: pointer;
+      }
+
+      .tab-btn:last-child {
+        border-right: 1px solid var(--border-strong);
+      }
+
+      .tab-btn.active {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      .kernel-view {
+        display: none;
+        padding: 8px;
+        background: var(--bg-inset);
+        flex: 1;
+      }
+
+      .kernel-view.active {
+        display: block;
+      }
+
+      .dag-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 5px;
+        margin-bottom: 8px;
+      }
+
+      .dag-node {
+        background: #020503;
+        border: 1px solid var(--border);
+        padding: 6px 7px;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        position: relative;
+      }
+
+      .dag-node:hover,
+      .dag-node.selected {
+        border-color: var(--green);
+        background: #07120a;
+      }
+
+      .dag-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .dag-idx {
+        font-size: 9px;
+        color: var(--text-dim);
+        letter-spacing: 0.08em;
+      }
+
+      .dag-kind {
+        font-size: 8px;
+        padding: 1px 4px;
+        border: 1px solid var(--border-strong);
+        color: var(--green);
+        letter-spacing: 0.06em;
+      }
+
+      .dag-name {
+        font-size: 10px;
+        font-weight: 700;
+        color: var(--text);
+        letter-spacing: 0.04em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .dag-meta {
+        font-size: 9px;
+        color: var(--text-dim);
+        line-height: 1.4;
+      }
+
+      .dag-ms {
+        font-size: 10px;
+        color: var(--green);
+        font-weight: 600;
+        margin-top: auto;
+        padding-top: 4px;
+        border-top: 1px solid var(--border);
+      }
+
+      .dag-lower {
+        display: grid;
+        grid-template-columns: 0.95fr 1.15fr;
+        gap: 6px;
+      }
+
+      .sub-box {
+        background: #020503;
+        border: 1px solid var(--border);
+        padding: 7px 8px;
+        min-width: 0;
+      }
+
+      .sub-title {
+        font-size: 9px;
+        color: var(--green);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        margin-bottom: 6px;
+        padding-bottom: 4px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .bar-row {
+        display: grid;
+        grid-template-columns: 84px 1fr 44px;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 5px;
+        font-size: 9.5px;
+      }
+
+      .bar-row:last-child {
+        margin-bottom: 0;
+      }
+
+      .bar-label {
+        color: var(--text-dim);
+        letter-spacing: 0.04em;
+      }
+
+      .bar-track {
+        height: 8px;
+        background: #07120a;
+        border: 1px solid var(--border);
+        position: relative;
+      }
+
+      .bar-fill {
+        height: 100%;
+        background: var(--green);
+        width: 0%;
+      }
+
+      .bar-val {
+        text-align: right;
+        color: var(--text);
+      }
+
+      .opt-chips {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 5px;
+      }
+
+      .opt-chip {
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        padding: 3px 5px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 4px;
+        font-size: 9px;
+        min-width: 0;
+        overflow: hidden;
+      }
+
+      .opt-chip-name {
+        color: var(--text);
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .opt-chip-stat {
+        color: var(--green);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .opt-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 10px;
+        background: #020503;
+      }
+
+      .opt-table th,
+      .opt-table td {
+        border: 1px solid var(--border);
+        padding: 6px 8px;
+        text-align: left;
+        vertical-align: top;
+      }
+
+      .opt-table th {
+        background: var(--bg-panel);
+        color: var(--green);
+        font-size: 9px;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+
+      .opt-table td.pass-id {
+        color: var(--text);
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .opt-table td.pass-on {
+        color: var(--green);
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
+      .opt-table td.pass-impact {
+        color: var(--green-bright);
+        white-space: nowrap;
+      }
+
+      .wgsl-layout {
+        display: grid;
+        grid-template-columns: 158px 1fr;
+        gap: 6px;
+      }
+
+      .wgsl-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .wgsl-item {
+        background: #020503;
+        border: 1px solid var(--border);
+        padding: 6px 8px;
+        text-align: left;
+        cursor: pointer;
+        font-family: inherit;
+        color: var(--text-dim);
+        font-size: 10px;
+        text-transform: none;
+        letter-spacing: 0.03em;
+      }
+
+      .wgsl-item:hover {
+        border-color: var(--green);
+        color: var(--text);
+      }
+
+      .wgsl-item.active {
+        background: var(--green);
+        border-color: var(--green);
+        color: #020804;
+        font-weight: 700;
+      }
+
+      .wgsl-viewer {
+        background: #010302;
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .wgsl-meta {
+        padding: 6px 10px;
+        background: var(--bg-panel);
+        border-bottom: 1px solid var(--border);
+        font-size: 10px;
+        color: var(--green);
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .wgsl-summary {
+        padding: 5px 10px;
+        background: #030804;
+        border-bottom: 1px solid var(--border);
+        font-size: 10px;
+        color: var(--text-dim);
+      }
+
+      #wgsl-code {
+        margin: 0;
+        padding: 10px;
+        font-size: 10.5px;
+        line-height: 1.48;
+        color: var(--text);
+        max-height: 310px;
+        overflow: auto;
+        white-space: pre;
+      }
+
+      .wg-kw { color: var(--green); font-weight: 600; }
+      .wg-attr { color: #a7f3d0; }
+      .wg-type { color: #6ee7b7; }
+      .wg-cmt { color: #4c7557; }
+      .wg-num { color: #d9f99d; }
+
+      @media (max-width: 820px) {
+        .lower-row {
+          grid-template-columns: 1fr;
+        }
+        .gallery-panel {
+          border-right: none;
+          border-bottom: 1px solid var(--border);
+        }
+      }
+
+      @media (max-width: 720px) {
+        .dag-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .dag-lower,
+        .wgsl-layout {
+          grid-template-columns: 1fr;
+        }
+        .opt-chips {
+          grid-template-columns: 1fr;
+        }
+        .stage {
+          grid-template-columns: 1fr;
+        }
+        .panel {
+          border-right: none;
+          border-bottom: 1px solid var(--border);
+        }
+        .panel:last-child {
+          border-bottom: none;
+        }
+        .hud-row {
+          grid-template-columns: 1fr;
+        }
+        .telemetry-pane {
+          border-right: none;
+          border-bottom: 1px solid var(--border);
+        }
+        .photo-grid {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="boot-screen" role="status" aria-live="polite">
+      <div class="boot-frame">
+        <div class="boot-head">
+          <div class="boot-brand">
+            <img src="./logo.svg" class="boot-logo" alt="TensorScript v2 logo" />
+            <div>
+              <div class="boot-title">TENSORSCRIPT V2</div>
+              <div class="boot-sub">3D GAUSSIAN SPLATTING · WEBGPU</div>
+            </div>
+          </div>
+          <div class="boot-badge" id="boot-badge">LOADING</div>
+        </div>
+
+        <div class="boot-steps">
+          <div class="boot-row active" id="bstep-gpu">
+            <span class="boot-idx">[01]</span>
+            <span>WEBGPU DEVICE</span>
+            <span class="boot-detail" id="bdet-gpu">requesting adapter &amp; device...</span>
+            <span class="boot-state" id="bst-gpu">WAIT</span>
+          </div>
+          <div class="boot-row" id="bstep-manifest">
+            <span class="boot-idx">[02]</span>
+            <span>DATASET JSON</span>
+            <span class="boot-detail" id="bdet-manifest">queued</span>
+            <span class="boot-state" id="bst-manifest">---</span>
+          </div>
+          <div class="boot-row" id="bstep-images">
+            <span class="boot-idx">[03]</span>
+            <span>TRAINING PHOTOS</span>
+            <span class="boot-detail" id="bdet-images">queued</span>
+            <span class="boot-state" id="bst-images">---</span>
+          </div>
+          <div class="boot-row" id="bstep-compile">
+            <span class="boot-idx">[04]</span>
+            <span>COMPILE WGSL</span>
+            <span class="boot-detail" id="bdet-compile">queued</span>
+            <span class="boot-state" id="bst-compile">---</span>
+          </div>
+        </div>
+
+        <div class="boot-progress-wrap">
+          <div class="boot-progress-meta">
+            <span id="boot-msg">INITIALIZING WEBGPU...</span>
+            <span id="boot-pct">0%</span>
+          </div>
+          <div class="boot-bar-track">
+            <div id="boot-bar-fill"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="shell">
+      <div class="anim-tier tier-1">
+        <header>
+          <div class="brand">
+            <img
+              src="./logo.svg"
+              class="brand-logo"
+              alt="TensorScript v2 layered matrix logo"
+            />
+            <h1>TENSORSCRIPT V2 // 3D GAUSSIAN SPLATTING</h1>
+            <span class="brand-sub">TANKS &amp; TEMPLES TRAIN · WEBGPU</span>
+          </div>
+          <div id="status">INITIALIZING WEBGPU...</div>
+        </header>
+
+        <div class="controls">
+          <button id="btn-toggle" class="primary">PAUSE</button>
+          <button id="btn-orbit">ORBIT: OFF</button>
+          <button id="btn-reset">RESET</button>
+          <span class="ctrl-sep" aria-hidden="true"></span>
+          <label class="ctrl-field">
+            SPLATS
+            <select id="select-gaussians">
+              <option value="8192">8,192</option>
+              <option value="16384">16,384</option>
+              <option value="32768" selected>32,768</option>
+            </select>
+          </label>
+          <label class="ctrl-field">
+            VIEWS
+            <select id="select-views">
+              <option value="16">16 CAM</option>
+              <option value="24">24 CAM</option>
+              <option value="32" selected>32 CAM</option>
+              <option value="64">64 CAM</option>
+            </select>
+          </label>
+          <span class="ctrl-sep" aria-hidden="true"></span>
+          <label class="slider-group">
+            LR <span id="lr-val">0.025</span>
+            <input id="slider-lr" type="range" min="0.005" max="0.06" step="0.005" value="0.025" />
+          </label>
+        </div>
+      </div>
+
+      <div class="stage anim-tier tier-2">
+        <div class="panel" id="panel-target">
+          <div class="panel-header">
+            <div class="panel-title" id="target-title">01 / PHOTO #1</div>
+            <div class="panel-actions">
+              <button class="icon-btn" data-fullscreen="panel-target" title="Fullscreen">FULL</button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-target" width="512" height="342"></canvas>
+          </div>
+        </div>
+
+        <div class="panel" id="panel-pred">
+          <div class="panel-header">
+            <div class="panel-title">02 / 3D SPLATS</div>
+            <div class="panel-actions">
+              <button class="icon-btn" id="btn-zoom-out" title="Zoom Out">-</button>
+              <button class="icon-btn" id="btn-zoom-reset" title="Reset Zoom">1.0×</button>
+              <button class="icon-btn" id="btn-zoom-in" title="Zoom In">+</button>
+              <button class="icon-btn" id="btn-fs-pred" data-fullscreen="panel-pred" title="Fullscreen (or double-click)">FULL</button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-pred" width="512" height="342"></canvas>
+          </div>
+        </div>
+
+        <div class="panel" id="panel-err">
+          <div class="panel-header">
+            <div class="panel-title">03 / ERROR (4X)</div>
+            <div class="panel-actions">
+              <button class="icon-btn" data-fullscreen="panel-err" title="Fullscreen">FULL</button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="canvas-err" width="512" height="342"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="hud-row anim-tier tier-3">
+        <div class="telemetry-pane">
+          <div class="pane-bar">
+            <div class="panel-title">METRICS</div>
+            <div class="pane-meta" id="telem-elapsed">0.0s</div>
+          </div>
+          <div id="metrics">
+            <div class="inst-grid">
+              <div class="inst-cell">
+                <div class="inst-head">
+                  <span>PSNR</span>
+                  <span class="inst-sub" id="inst-loss">MAX 0.000</span>
+                </div>
+                <div class="inst-val"><span id="inst-psnr">--.-</span><span class="unit">dB</span></div>
+                <div class="led-meter" id="meter-psnr"></div>
+              </div>
+              <div class="inst-cell">
+                <div class="inst-head">
+                  <span>GPU TIME / STEP</span>
+                  <span class="inst-sub" id="inst-duty">--%</span>
+                </div>
+                <div class="inst-val"><span id="inst-gpu">--.-</span><span class="unit">ms</span></div>
+                <div class="led-meter" id="meter-gpu"></div>
+              </div>
+              <div class="inst-cell">
+                <div class="inst-head">
+                  <span>STEPS / SEC</span>
+                  <span class="inst-sub" id="inst-wall">WALL --ms</span>
+                </div>
+                <div class="inst-val"><span id="inst-sps">--.-</span><span class="unit">/s</span></div>
+                <div class="led-meter" id="meter-sps"></div>
+              </div>
+            </div>
+
+            <div class="annun-row">
+              <div class="lamps">
+                <span class="lamp" id="lamp-train">TRAINING</span>
+                <span class="lamp" id="lamp-orbit">ORBIT</span>
+                <span class="lamp" id="lamp-f16">F16</span>
+                <span class="lamp" id="lamp-ts">TIMESTAMPS</span>
+              </div>
+              <div class="step-counter">STEP <strong id="inst-step">000000</strong></div>
+            </div>
+
+            <div class="spec-bus">
+              <div class="spec-item">
+                <span class="spec-k">MSE LOSS</span>
+                <span class="spec-v" id="spec-loss">0.00000</span>
+              </div>
+              <div class="spec-item">
+                <span class="spec-k">SPLATS</span>
+                <span class="spec-v" id="spec-splats">16,384</span>
+              </div>
+              <div class="spec-item">
+                <span class="spec-k">RESOLUTION</span>
+                <span class="spec-v" id="spec-res">512x342</span>
+              </div>
+              <div class="spec-item">
+                <span class="spec-k">ZOOM</span>
+                <span class="spec-v" id="spec-zoom">1.00x</span>
+              </div>
+              <div class="spec-item">
+                <span class="spec-k">BUFFERS</span>
+                <span class="spec-v" id="spec-bufs">0</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-box">
+          <div class="pane-bar">
+            <div class="panel-title">MSE LOSS</div>
+            <div class="pane-meta">0 TO ALL-TIME MAX</div>
+          </div>
+          <div class="chart-wrap">
+            <span id="loss-max-label" class="chart-axis">MAX: -</span>
+            <span class="chart-axis chart-axis-min">0.000</span>
+            <svg id="loss-svg" viewBox="0 0 260 100" preserveAspectRatio="none">
+              <line x1="0" y1="28" x2="260" y2="28" stroke="#0d2113" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="51" x2="260" y2="51" stroke="#0d2113" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="74" x2="260" y2="74" stroke="#0d2113" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="65" y1="0" x2="65" y2="100" stroke="#0b1c10" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="130" y1="0" x2="130" y2="100" stroke="#0b1c10" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="195" y1="0" x2="195" y2="100" stroke="#0b1c10" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="96" x2="260" y2="96" stroke="#1e4628" stroke-width="1" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="6" x2="260" y2="6" stroke="#1e4628" stroke-width="1" stroke-dasharray="2,3" vector-effect="non-scaling-stroke" />
+              <polyline id="loss-line" fill="none" stroke="#7ee787" stroke-width="1.6" vector-effect="non-scaling-stroke" points="" />
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="lower-row anim-tier tier-4">
+        <div class="gallery-panel">
+          <div class="pane-bar">
+            <div class="panel-title" id="gallery-title">TRAINING PHOTOS (16)</div>
+            <div class="gallery-hint">CLICK TO VIEW</div>
+          </div>
+          <div id="photo-grid" class="photo-grid"></div>
+        </div>
+
+        <div class="kernel-panel" id="kernel-panel">
+          <div class="pane-bar">
+            <div class="panel-title">COMPILED KERNELS</div>
+            <div class="kernel-bar-right">
+              <span class="pane-meta" id="kernel-summary">COMPILING...</span>
+              <div class="tab-group" role="tablist">
+                <button class="tab-btn active" data-ktab="dag">PIPELINE</button>
+                <button class="tab-btn" data-ktab="opts">OPTS</button>
+                <button class="tab-btn" data-ktab="wgsl">WGSL</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="kernel-view active" id="kview-dag">
+            <div class="dag-grid" id="dag-grid"></div>
+            <div class="dag-lower">
+              <div class="sub-box">
+                <div class="sub-title">
+                  <span>GPU TIME BY STAGE</span>
+                  <span id="gpu-profile-total">TIMESTAMPS</span>
+                </div>
+                <div id="stage-bars"></div>
+              </div>
+              <div class="sub-box">
+                <div class="sub-title">
+                  <span>OPTIMIZATIONS</span>
+                  <span>CLICK STAGE FOR WGSL</span>
+                </div>
+                <div class="opt-chips" id="opt-chips"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="kernel-view" id="kview-opts">
+            <table class="opt-table">
+              <thead>
+                <tr>
+                  <th>PASS_ID</th>
+                  <th>STAGE</th>
+                  <th>STATE</th>
+                  <th>MECHANISM</th>
+                  <th>IMPACT</th>
+                </tr>
+              </thead>
+              <tbody id="opt-table-body"></tbody>
+            </table>
+          </div>
+
+          <div class="kernel-view" id="kview-wgsl">
+            <div class="wgsl-layout">
+              <div class="wgsl-list" id="wgsl-list"></div>
+              <div class="wgsl-viewer">
+                <div class="wgsl-meta" id="wgsl-meta">SELECT A KERNEL</div>
+                <div class="wgsl-summary" id="wgsl-summary"></div>
+                <pre id="wgsl-code">// Waiting for first compiled step...</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      window.addEventListener("error", (e) => {
+        const el = document.getElementById("status");
+        if (el) { el.textContent = "JS_ERR // " + (e.message || e.error); el.style.color = "#ff5555"; }
+      });
+      window.addEventListener("unhandledrejection", (e) => {
+        const el = document.getElementById("status");
+        if (el) { el.textContent = "ASYNC_ERR // " + e.reason; el.style.color = "#ff5555"; }
+      });
+      if (location.protocol === "file:") {
+        const el = document.getElementById("status");
+        if (el) { el.textContent = "ERR // RUN `pnpm dev` AND OPEN http://localhost:5173/"; el.style.color = "#ff5555"; }
+      }
+    </script>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
