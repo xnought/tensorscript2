@@ -105,11 +105,27 @@ export function createMemoryGgufSource(bytes: Uint8Array): GgufSource {
 
 /** Create an HTTP Range-based GgufSource (for streaming 17+ GB GGUFs in browser with <250MB JS heap). */
 export async function createUrlGgufSource(url: string): Promise<GgufSource> {
-  const head = await fetch(url, { method: "HEAD" });
-  if (!head.ok) throw new Error(`HTTP ${head.status} for ${url}`);
-  const len = Number(head.headers.get("Content-Length") ?? 0);
+  // Probe size with a 1-byte Range GET (with cache: "no-store") instead of HEAD,
+  // avoiding browser disk-cache entry locks on multi-GB files.
+  const probe = await fetch(url, {
+    headers: { Range: "bytes=0-0" },
+    cache: "no-store",
+  });
+  if (!probe.ok && probe.status !== 206) {
+    throw new Error(`HTTP ${probe.status} for ${url}`);
+  }
+  await probe.arrayBuffer();
+  let len = 0;
+  const cr = probe.headers.get("Content-Range");
+  if (cr) {
+    const m = /\/(\d+)$/.exec(cr);
+    if (m) len = Number(m[1]);
+  }
+  if (!len) {
+    len = Number(probe.headers.get("Content-Length") ?? 0);
+  }
   if (!len || !Number.isFinite(len)) {
-    throw new Error(`Server did not return Content-Length for ${url}`);
+    throw new Error(`Server did not return Content-Range or Content-Length for ${url}`);
   }
   return {
     byteLength: len,
@@ -117,6 +133,7 @@ export async function createUrlGgufSource(url: string): Promise<GgufSource> {
       const end = offset + length - 1;
       const res = await fetch(url, {
         headers: { Range: `bytes=${offset}-${end}` },
+        cache: "no-store",
       });
       if (!res.ok && res.status !== 206) {
         throw new Error(`HTTP ${res.status} reading range ${offset}-${end} of ${url}`);

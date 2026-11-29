@@ -23,7 +23,7 @@ function localModelsPlugin(): Plugin {
         const total = stat.size;
         res.setHeader("Content-Type", "application/octet-stream");
         res.setHeader("Accept-Ranges", "bytes");
-        res.setHeader("Cache-Control", "public, max-age=3600");
+        res.setHeader("Cache-Control", "no-store");
 
         if (req.method === "HEAD") {
           res.setHeader("Content-Length", String(total));

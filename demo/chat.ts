@@ -240,7 +240,8 @@ function splitThinking(raw: string): { think: string | null; answer: string; thi
 async function openModelSource(spec: ModelSpec) {
   try {
     return await createUrlGgufSource(spec.localUrl);
-  } catch {
+  } catch (err) {
+    console.warn(`[chat] local model probe failed for ${spec.localUrl}:`, err);
     setBootProgress(10, `LOCAL CACHE MISS — STREAMING FROM HUGGING FACE...`);
     return await createUrlGgufSource(spec.remoteUrl);
   }
@@ -248,6 +249,11 @@ async function openModelSource(spec: ModelSpec) {
 
 async function loadModel(modelId: ModelId): Promise<void> {
   modelSelect.value = modelId;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("model") !== modelId) {
+    url.searchParams.set("model", modelId);
+    window.history.replaceState(null, "", url.toString());
+  }
   const spec = MODELS[modelId];
   bootModelTag.textContent = spec.label;
   bootScreen.classList.remove("boot-hidden", "boot-exit");
@@ -560,4 +566,6 @@ document.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
   }),
 };
 
-void loadModel("granite");
+const initialParam = new URLSearchParams(window.location.search).get("model");
+const initialModel: ModelId = initialParam === "qwen3moe" || initialParam === "qwen" ? "qwen3moe" : "granite";
+void loadModel(initialModel);
