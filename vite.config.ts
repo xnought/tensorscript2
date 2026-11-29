@@ -64,6 +64,7 @@ function localModelsPlugin(): Plugin {
 
 export default defineConfig({
   root: "demo",
+  base: "./",
   plugins: [localModelsPlugin()],
   server: {
     port: 5173,

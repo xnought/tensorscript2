@@ -5,7 +5,8 @@
 <h1 align="center">TensorScript v2</h1>
 
 <p align="center">
-  A lazy, fusing WebGPU tensor compiler, autograd engine, and quantized MoE inference runtime in pure TypeScript — zero ML framework dependencies.
+  A lazy, fusing WebGPU tensor compiler, autograd engine, and quantized MoE inference runtime in pure TypeScript — zero ML framework dependencies.<br/>
+  <b><a href="https://xnought.github.io/tensorscript2/">Live 3DGS Demo</a></b> · <b><a href="https://xnought.github.io/tensorscript2/chat.html">Live MoE Chat Demo</a></b>
 </p>
 
 ---

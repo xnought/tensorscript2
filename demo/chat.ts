@@ -215,13 +215,17 @@ function updateStagesUI(trace: LlmTokenTrace): void {
 }
 
 async function openModelSource(spec: ModelSpec) {
-  try {
-    return await createUrlGgufSource(spec.localUrl);
-  } catch (err) {
-    console.warn(`[chat] local model probe failed for ${spec.localUrl}:`, err);
-    setBootProgress(10, `LOCAL CACHE MISS — STREAMING FROM HUGGING FACE...`);
-    return await createUrlGgufSource(spec.remoteUrl);
+  const isLocal =
+    window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+  if (isLocal) {
+    try {
+      return await createUrlGgufSource(spec.localUrl);
+    } catch (err) {
+      console.warn(`[chat] local model probe failed for ${spec.localUrl}:`, err);
+    }
   }
+  setBootProgress(10, `STREAMING FROM HUGGING FACE CDN...`);
+  return await createUrlGgufSource(spec.remoteUrl);
 }
 
 async function loadModel(modelId: ModelId): Promise<void> {
