@@ -167,6 +167,32 @@ export class BufferPool {
     }
   }
 
+  async readUint32(buf: ManagedBuffer, count: number): Promise<Uint32Array> {
+    const byteLength = count * 4;
+    const copyBytes = roundUp4(byteLength);
+    const staging = this.acquire(copyBytes, readbackUsage());
+    let ok = false;
+    try {
+      const encoder = this.device.createCommandEncoder();
+      encoder.copyBufferToBuffer(buf.gpuBuffer, 0, staging.gpuBuffer, 0, copyBytes);
+      this.device.queue.submit([encoder.finish()]);
+      await staging.gpuBuffer.mapAsync(GPUMapMode.READ, 0, copyBytes);
+      const copy = new Uint32Array(staging.gpuBuffer.getMappedRange(0, byteLength).slice(0));
+      staging.gpuBuffer.unmap();
+      ok = true;
+      return copy;
+    } finally {
+      if (ok) {
+        this.release(staging);
+      } else {
+        staging.released = true;
+        this.allActive.delete(staging);
+        this.activeBytes -= staging.bucketBytes;
+        staging.gpuBuffer.destroy();
+      }
+    }
+  }
+
   getStats(): PoolStats {
     let pooledBuffers = 0;
     for (const list of this.freeLists.values()) pooledBuffers += list.length;

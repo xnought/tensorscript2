@@ -44,3 +44,11 @@ export {
   type RealPhotoView,
   type TrainingViewSpec,
 } from "./examples/fastSplat3d.js";
+export {
+  LlmEngine,
+  type LlmKernelEntry,
+  type LlmModelConfig,
+  type LlmTokenTrace,
+} from "./llm/engine.js";
+export { parseGguf, GgmlType, type GgufFile, type GgufTensorInfo } from "./llm/gguf.js";
+export { GgufTokenizer, type ChatMessage } from "./llm/tokenizer.js";

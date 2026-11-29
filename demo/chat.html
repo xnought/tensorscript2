@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TENSORSCRIPT_V2 // MOE &amp; LLM CHAT</title>
+    <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #020403;
+        --bg-panel: #060a07;
+        --bg-inset: #030604;
+        --bg-hover: #0d1a10;
+        --border: #17331e;
+        --border-strong: #275933;
+        --green: #7ee787;
+        --green-bright: #a7f3d0;
+        --green-mid: #34a853;
+        --green-dim: #4c7557;
+        --text: #d6f5dc;
+        --text-dim: #5d8768;
+        --err: #ff5555;
+      }
+
+      * {
+        box-sizing: border-box;
+        border-radius: 0;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.22) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.22) 1px, transparent 1px);
+        background-size: 24px 24px;
+        color: var(--text);
+        font-family: "Share Tech Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 13px;
+        font-variant-numeric: tabular-nums;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .shell {
+        max-width: 1420px;
+        height: 100vh;
+        margin: 0 auto;
+        padding: 12px 16px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      /* ── Boot Overlay ── */
+      #boot-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.24) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.24) 1px, transparent 1px);
+        background-size: 24px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        opacity: 1;
+        transition: opacity 260ms ease, transform 260ms ease;
+      }
+      #boot-screen.boot-exit { opacity: 0; transform: scale(1.015); pointer-events: none; }
+      #boot-screen.boot-hidden { display: none; }
+
+      .boot-frame {
+        width: 100%;
+        max-width: 560px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+      }
+      .boot-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 14px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+      .boot-brand { display: flex; align-items: center; gap: 12px; }
+      .boot-logo { width: 38px; height: 38px; display: block; }
+      .boot-title {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 1;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+      .boot-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+      .boot-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+      .boot-step {
+        display: grid;
+        grid-template-columns: 28px 1fr auto;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 10px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        font-size: 11px;
+        color: var(--text-dim);
+      }
+      .boot-step.active { border-color: var(--border-strong); color: var(--text); }
+      .boot-step.done { border-color: var(--border); color: var(--green); }
+      .boot-step.error { border-color: var(--err); color: var(--err); }
+      .boot-bar-wrap {
+        height: 8px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        margin-top: 4px;
+        overflow: hidden;
+      }
+      .boot-bar-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--green);
+        transition: width 120ms linear;
+      }
+      .boot-status { font-size: 11px; color: var(--text-dim); display: flex; justify-content: space-between; }
+
+      /* ── Topbar ── */
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 12px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+        flex-shrink: 0;
+        flex-wrap: wrap;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .brand img { width: 32px; height: 32px; display: block; }
+      .brand-title {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 0.95;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+      .brand-sub { font-size: 10px; color: var(--text-dim); letter-spacing: 0.08em; }
+
+      .nav-links { display: flex; gap: 6px; align-items: center; }
+      .nav-link {
+        text-decoration: none;
+        padding: 5px 10px;
+        border: 1px solid var(--border);
+        background: var(--bg-inset);
+        color: var(--text-dim);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+      }
+      .nav-link:hover { border-color: var(--border-strong); color: var(--text); }
+      .nav-link.active {
+        border-color: var(--green);
+        color: var(--green);
+        background: rgba(126, 231, 135, 0.08);
+      }
+
+      .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      select, button {
+        font-family: inherit;
+        font-size: 11px;
+        background: var(--bg-inset);
+        color: var(--text);
+        border: 1px solid var(--border-strong);
+        padding: 5px 10px;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+      }
+      select:hover, button:hover { background: var(--bg-hover); border-color: var(--green); }
+      button.primary {
+        background: rgba(126, 231, 135, 0.14);
+        border-color: var(--green);
+        color: var(--green);
+      }
+      button.primary:hover { background: rgba(126, 231, 135, 0.24); }
+      button.danger { border-color: #662222; color: #ff8888; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+      /* ── Main 2-Column Workspace ── */
+      .workspace {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+        gap: 10px;
+      }
+
+      .card {
+        background: var(--bg-panel);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 6px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        color: var(--green);
+        flex-shrink: 0;
+      }
+      .card-head-meta { color: var(--text-dim); font-size: 10px; }
+
+      /* ── Left: Chat Terminal ── */
+      .presets {
+        display: flex;
+        gap: 6px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--border);
+        background: #040805;
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
+      .preset-btn {
+        font-size: 10px;
+        padding: 3px 8px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+        background: var(--bg-inset);
+      }
+      .preset-btn:hover { color: var(--green); border-color: var(--green); }
+
+      #chat-log {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        background: var(--bg-inset);
+      }
+      .msg {
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        padding: 8px 10px;
+      }
+      .msg.user { border-left: 3px solid var(--border-strong); }
+      .msg.assistant { border-left: 3px solid var(--green); }
+      .msg-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: var(--text-dim);
+        margin-bottom: 4px;
+        letter-spacing: 0.08em;
+      }
+      .msg.assistant .msg-role { color: var(--green); }
+      .msg-body {
+        white-space: pre-wrap;
+        word-break: break-word;
+        line-height: 1.5;
+        color: var(--text);
+        font-size: 13px;
+      }
+      .msg-stats {
+        margin-top: 6px;
+        padding-top: 5px;
+        border-top: 1px dashed var(--border);
+        font-size: 10px;
+        color: var(--green-dim);
+      }
+      .cursor-blink {
+        display: inline-block;
+        width: 7px;
+        height: 13px;
+        background: var(--green);
+        vertical-align: -2px;
+        margin-left: 2px;
+        animation: blink 0.8s steps(2) infinite;
+      }
+      @keyframes blink { 50% { opacity: 0; } }
+
+      .composer {
+        display: flex;
+        gap: 6px;
+        padding: 8px 10px;
+        border-top: 1px solid var(--border);
+        background: var(--bg-panel);
+        flex-shrink: 0;
+      }
+      #prompt-input {
+        flex: 1;
+        background: var(--bg-inset);
+        border: 1px solid var(--border-strong);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 13px;
+        padding: 7px 10px;
+        outline: none;
+      }
+      #prompt-input:focus { border-color: var(--green); }
+
+      /* ── Right: Telemetry + MoE Routing + Compiled WGSL ── */
+      .right-col {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        min-height: 0;
+      }
+
+      .meters {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 6px;
+        padding: 8px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+      .meter {
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        padding: 6px 8px;
+      }
+      .meter-label { font-size: 9px; color: var(--text-dim); letter-spacing: 0.08em; }
+      .meter-val {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 1.05;
+        color: var(--green);
+      }
+      .led-bar {
+        display: grid;
+        grid-template-columns: repeat(10, 1fr);
+        gap: 2px;
+        margin-top: 4px;
+      }
+      .led { height: 4px; background: #0e1f13; }
+      .led.on { background: var(--green); }
+
+      /* GPU Stage Breakdown */
+      .stages-box {
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        border-bottom: 1px solid var(--border);
+      }
+      .stage-row {
+        display: grid;
+        grid-template-columns: 92px 1fr 64px;
+        align-items: center;
+        gap: 8px;
+        font-size: 10px;
+      }
+      .stage-name { color: var(--text-dim); }
+      .stage-track { height: 8px; background: var(--bg-inset); border: 1px solid var(--border); }
+      .stage-fill { height: 100%; width: 0%; background: var(--green); transition: width 120ms linear; }
+      .stage-ms { text-align: right; color: var(--green); }
+
+      /* MoE Expert Routing Matrix */
+      .moe-box {
+        padding: 8px 10px;
+        background: var(--bg-inset);
+      }
+      .moe-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: var(--text-dim);
+        margin-bottom: 6px;
+      }
+      .moe-grid {
+        display: grid;
+        grid-template-columns: repeat(16, minmax(0, 1fr));
+        gap: 3px;
+      }
+      .exp-cell {
+        height: 20px;
+        border: 1px solid var(--border);
+        background: #040905;
+        color: #35543e;
+        font-size: 9px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .exp-cell.active {
+        border-color: var(--green);
+        background: rgba(126, 231, 135, 0.22);
+        color: var(--green-bright);
+        font-weight: 700;
+      }
+
+      /* Compiled Kernels Panel */
+      .kernels-card { flex: 1; min-height: 0; }
+      .kernel-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-inset);
+        flex-shrink: 0;
+      }
+      .ktab {
+        font-size: 10px;
+        padding: 3px 7px;
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        color: var(--text-dim);
+      }
+      .ktab.active {
+        border-color: var(--green);
+        color: var(--green);
+        background: rgba(126, 231, 135, 0.1);
+      }
+      .kernel-meta {
+        padding: 5px 10px;
+        background: #040805;
+        border-bottom: 1px solid var(--border);
+        font-size: 10px;
+        color: var(--green-dim);
+        display: flex;
+        justify-content: space-between;
+        flex-shrink: 0;
+      }
+      #wgsl-view {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+        margin: 0;
+        padding: 8px 10px;
+        background: #020503;
+        font-size: 10.5px;
+        line-height: 1.45;
+        white-space: pre;
+        color: var(--text);
+      }
+      .wg-kw { color: var(--green); font-weight: 600; }
+      .wg-attr { color: #a7f3d0; }
+      .wg-type { color: #6ee7b7; }
+      .wg-cmt { color: #4c7557; }
+      .wg-num { color: #d9f99d; }
+
+      @media (max-width: 960px) {
+        .shell { height: auto; }
+        .workspace { grid-template-columns: 1fr; }
+        #chat-log { min-height: 320px; }
+        #wgsl-view { max-height: 280px; }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Real Hardware Boot Overlay -->
+    <div id="boot-screen">
+      <div class="boot-frame">
+        <div class="boot-head">
+          <div class="boot-brand">
+            <img class="boot-logo" src="./logo.svg" alt="TensorScript v2" />
+            <div>
+              <div class="boot-title">TENSORSCRIPT_V2 // MOE_CHAT</div>
+              <div class="boot-sub">WEBGPU Q4_0 / MOE AUTOREGRESSIVE ENGINE</div>
+            </div>
+          </div>
+          <div id="boot-pct" style="font-family: VT323, monospace; font-size: 26px; color: var(--green)">0%</div>
+        </div>
+        <div class="boot-body">
+          <div class="boot-step active" id="bstep-0"><span>01</span><span>WEBGPU ADAPTER &amp; TIMESTAMP QUERY</span><span id="bstat-0">INIT</span></div>
+          <div class="boot-step" id="bstep-1"><span>02</span><span>FETCH GGUF WEIGHTS</span><span id="bstat-1">WAIT</span></div>
+          <div class="boot-step" id="bstep-2"><span>03</span><span>REPACK Q4 TENSORS TO GPU</span><span id="bstat-2">WAIT</span></div>
+          <div class="boot-step" id="bstep-3"><span>04</span><span>COMPILE WGSL &amp; WARMUP PASS</span><span id="bstat-3">WAIT</span></div>
+          <div class="boot-bar-wrap"><div class="boot-bar-fill" id="boot-bar"></div></div>
+          <div class="boot-status">
+            <span id="boot-msg">INITIALIZING WEBGPU DEVICE...</span>
+            <span id="boot-model-tag">GRANITE-3.1-1B-A400M</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="./logo.svg" alt="TensorScript v2" />
+          <div>
+            <div class="brand-title">TENSORSCRIPT_V2 // MOE_CHAT</div>
+            <div class="brand-sub" id="adapter-sub">WEBGPU Q4_0 ENGINE · ZERO SERVER</div>
+          </div>
+        </div>
+
+        <nav class="nav-links">
+          <a class="nav-link" href="./index.html">3DGS TRAINER</a>
+          <a class="nav-link active" href="./chat.html">MOE CHAT</a>
+        </nav>
+
+        <div class="controls">
+          <select id="model-select" aria-label="Model">
+            <option value="granite">GRANITE-3.1-1B-A400M (MOE 32x8 Q4_0)</option>
+            <option value="qwen3">QWEN3-0.6B (DENSE Q4_0)</option>
+          </select>
+          <button id="btn-clear">CLEAR</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- Left: Streaming Chat Terminal -->
+        <section class="card">
+          <div class="card-head">
+            <span>CHAT TERMINAL</span>
+            <span class="card-head-meta" id="model-spec">24L · D=1024 · 32 EXP TOP-8 · 267 DISPATCHES/TOK</span>
+          </div>
+          <div class="presets">
+            <button class="preset-btn" data-prompt="Explain how WebGPU works in two sentences.">EXPLAIN WEBGPU</button>
+            <button class="preset-btn" data-prompt="Compare Mixture-of-Experts models with dense transformers in three bullet points.">MOE VS DENSE</button>
+            <button class="preset-btn" data-prompt="Write a short haiku about GPU compute shaders.">GPU HAIKU</button>
+            <button class="preset-btn" data-prompt="Write a clean TypeScript quicksort function.">QUICKSORT TS</button>
+          </div>
+          <div id="chat-log"></div>
+          <form class="composer" id="chat-form">
+            <input
+              id="prompt-input"
+              type="text"
+              placeholder="Ask Granite-3.1 MoE or Qwen3-0.6B running locally on your GPU..."
+              autocomplete="off"
+            />
+            <button type="submit" class="primary" id="btn-send">SEND</button>
+            <button type="button" class="danger" id="btn-stop" disabled>STOP</button>
+          </form>
+        </section>
+
+        <!-- Right: Telemetry + MoE Routing + Compiled Kernels -->
+        <section class="right-col">
+          <div class="card">
+            <div class="card-head">
+              <span>GPU DECODE TELEMETRY</span>
+              <span class="card-head-meta" id="gpu-ts-badge">TIMESTAMP QUERY: CHECKING</span>
+            </div>
+            <div class="meters">
+              <div class="meter">
+                <div class="meter-label">TOKENS / SEC</div>
+                <div class="meter-val" id="m-tps">0.0</div>
+                <div class="led-bar" id="led-tps"></div>
+              </div>
+              <div class="meter">
+                <div class="meter-label">GPU MS / TOK</div>
+                <div class="meter-val" id="m-gpu">0.00</div>
+                <div class="led-bar" id="led-gpu"></div>
+              </div>
+              <div class="meter">
+                <div class="meter-label">PREFILL MS</div>
+                <div class="meter-val" id="m-prefill">0</div>
+                <div class="led-bar" id="led-prefill"></div>
+              </div>
+              <div class="meter">
+                <div class="meter-label">KV SEQ POS</div>
+                <div class="meter-val" id="m-pos">0</div>
+                <div class="led-bar" id="led-pos"></div>
+              </div>
+            </div>
+
+            <div class="stages-box">
+              <div class="stage-row">
+                <span class="stage-name">ATTN PROJ</span>
+                <div class="stage-track"><div class="stage-fill" id="st-attnproj-bar"></div></div>
+                <span class="stage-ms" id="st-attnproj-ms">0.00 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name">ROPE + GQA</span>
+                <div class="stage-track"><div class="stage-fill" id="st-attnkv-bar"></div></div>
+                <span class="stage-ms" id="st-attnkv-ms">0.00 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name" id="st-ffn-label">MOE FFN</span>
+                <div class="stage-track"><div class="stage-fill" id="st-ffn-bar"></div></div>
+                <span class="stage-ms" id="st-ffn-ms">0.00 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name">LM HEAD</span>
+                <div class="stage-track"><div class="stage-fill" id="st-lm-bar"></div></div>
+                <span class="stage-ms" id="st-lm-ms">0.00 ms</span>
+              </div>
+            </div>
+
+            <div class="moe-box">
+              <div class="moe-head">
+                <span id="moe-title">MOE EXPERT ROUTER (LAYER 24 · 32 EXPERTS)</span>
+                <span id="moe-sparsity" style="color: var(--green)">8 / 32 ACTIVE (25%)</span>
+              </div>
+              <div class="moe-grid" id="moe-grid"></div>
+            </div>
+          </div>
+
+          <div class="card kernels-card">
+            <div class="card-head">
+              <span>COMPILED WGSL KERNELS</span>
+              <span class="card-head-meta" id="kernel-count">0 SHADERS</span>
+            </div>
+            <div class="kernel-tabs" id="kernel-tabs"></div>
+            <div class="kernel-meta">
+              <span id="k-meta-left">SELECT KERNEL</span>
+              <span id="k-meta-right">GRID: --</span>
+            </div>
+            <pre id="wgsl-view"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./chat.ts"></script>
+  </body>
+</html>
