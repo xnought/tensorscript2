@@ -1,0 +1,81 @@
+<p align="center">
+  <img src="demo/public/logo.svg" alt="TensorScript v2" width="72" />
+</p>
+
+<h1 align="center">TensorScript v2</h1>
+
+<p align="center">
+  A lazy, fusing WebGPU tensor compiler, autograd engine, and quantized MoE inference runtime in pure TypeScript — zero ML framework dependencies.
+</p>
+
+---
+
+### Live WebGPU Demos
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>3D Gaussian Splatting (Tanks &amp; Temples)</b><br/>
+      <sub>32,768 splats · 121 steps/s · 4.9 ms/step · 21.2 dB PSNR in 13s</sub><br/><br/>
+      <img src="assets/3dgs-demo.gif" alt="3D Gaussian Splatting live training in WebGPU" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Sparse MoE Chat (OLMoE-1B-7B &amp; Granite-3.1)</b><br/>
+      <sub>64×Top-8 MoE (132 tok/s) &amp; 32×Top-8 MoE (286 tok/s) · live expert routing</sub><br/><br/>
+      <img src="assets/moe-chat-demo.gif" alt="MoE Chat live WebGPU inference with expert routing" width="100%" />
+    </td>
+  </tr>
+</table>
+
+---
+
+### What It Is
+
+TensorScript v2 compiles lazy tensor graphs (`UOp` IR) into fused, `vec4<f32>`-vectorized WGSL compute shaders with reverse-mode autograd, JIT single-pass command encoding, hardware `timestamp-query` profiling, and a zero-dependency streaming GGUF `Q4_0` MoE engine — running identically in **Chrome/Safari WebGPU** and **Node.js (Dawn)**.
+
+---
+
+### End-to-End WebGPU Speeds
+
+Measured on Apple Silicon (live Chromium WebGPU, hardware `timestamp-query`):
+
+| Workload | Config | Speed | GPU Time | VRAM |
+|---|---|---:|---:|---:|
+| **3D Gaussian Splatting** (`train`) | 32,768 splats · 32 views · 512×284 | **121.5 steps/s** | **4.9 ms / step** | ~120 MB |
+| **Granite-3.1-1B-A400M** (MoE `Q4_0`) | 24L · 32 experts Top-8 (400M active) | **286.1 tok/s** | **2.84 ms / tok** | 0.80 GiB |
+| **OLMoE-1B-7B-0125** (MoE `Q4_0`) | 16L · 64 experts Top-8 (1.3B active) | **132.4 tok/s** | **5.53 ms / tok** | 3.83 GiB |
+| **Fused Elementwise JIT** (`Q2`) | 4M elements · 4 fused ops | **320 GB/s** | — | — |
+
+---
+
+### TensorScript v1 vs v2
+
+Head-to-head median GPU completion time on the exact same `GPUDevice` ([TensorScript v1](https://github.com/xnought/tensorscript) vs v2):
+
+| Operation | TensorScript v1 | TensorScript v2 | Speedup |
+|---|---:|---:|---:|
+| **Elementwise Chain** (`1M`, 4 fused ops) | 0.92 ms | **0.44 ms** | **2.1×** |
+| **Matmul** (`512 × 512`) | 2.78 ms | **0.84 ms** | **3.3×** |
+| **Matmul** (`1024 × 1024`) | 6.69 ms | **1.33 ms** | **5.0×** |
+| **Row Sum Reduction** (`1024 × 1024`) | 0.31 ms | **0.16 ms** | **1.9×** |
+| **Softmax** (`1024 × 512`) | 0.89 ms | **0.22 ms** | **4.1×** |
+| **2-Layer MLP Forward** (`256×512→512→256`) | 1.11 ms | **0.57 ms** | **2.0×** |
+
+---
+
+### Quickstart
+
+```bash
+pnpm install
+pnpm dev
+```
+
+- **3D Gaussian Splatting**: `http://localhost:5173/`
+- **MoE Chat (Granite-3.1-1B-A400M)**: `http://localhost:5173/chat.html?model=granite`
+- **MoE Chat (OLMoE-1B-7B-0125)**: `http://localhost:5173/chat.html?model=olmoe`
+
+```bash
+pnpm test       # 29/29 unit & gradcheck tests (0 GPU buffer leaks)
+pnpm typecheck  # strict TypeScript check
+pnpm bench      # WebGPU micro & macro benchmark suite
+```
