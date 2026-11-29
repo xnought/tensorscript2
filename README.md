@@ -6,7 +6,9 @@
 
 <p align="center">
   A lazy, fusing WebGPU tensor compiler, autograd engine, and quantized MoE inference runtime in pure TypeScript — zero ML framework dependencies.<br/>
-  <b><a href="https://xnought.github.io/tensorscript2/">Live 3DGS Demo</a></b> · <b><a href="https://xnought.github.io/tensorscript2/chat.html">Live MoE Chat Demo</a></b>
+  <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
+  <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
+  <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b>
 </p>
 
 ---
@@ -16,14 +18,14 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <b>3D Gaussian Splatting (Tanks &amp; Temples)</b><br/>
+      <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting (Tanks &amp; Temples)</a></b><br/>
       <sub>32,768 splats · 121 steps/s · 4.9 ms/step · 21.2 dB PSNR in 13s</sub><br/><br/>
-      <img src="assets/3dgs-demo.gif" alt="3D Gaussian Splatting live training in WebGPU" width="100%" />
+      <a href="https://xnought.github.io/tensorscript2/"><img src="assets/3dgs-demo.gif" alt="3D Gaussian Splatting live training in WebGPU" width="100%" /></a>
     </td>
     <td width="50%" align="center">
-      <b>Sparse MoE Chat (OLMoE-1B-7B &amp; Granite-3.1)</b><br/>
+      <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">Sparse MoE Chat</a> (<a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">OLMoE-1B-7B</a> &amp; <a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">Granite-3.1</a>)</b><br/>
       <sub>64×Top-8 MoE (132 tok/s) &amp; 32×Top-8 MoE (286 tok/s) · live expert routing</sub><br/><br/>
-      <img src="assets/moe-chat-demo.gif" alt="MoE Chat live WebGPU inference with expert routing" width="100%" />
+      <a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe"><img src="assets/moe-chat-demo.gif" alt="MoE Chat live WebGPU inference with expert routing" width="100%" /></a>
     </td>
   </tr>
 </table>
