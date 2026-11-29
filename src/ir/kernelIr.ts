@@ -9,7 +9,7 @@
  * SwiGLU/residual fusion, shared-memory hoisting), and lowered directly to WGSL.
  */
 
-export type KType = "f32" | "u32" | "i32" | "bool" | "vec2<f32>" | "vec4<f32>" | "vec4<u32>";
+export type KType = "f32" | "u32" | "i32" | "bool" | "vec2<f32>" | "vec2<u32>" | "vec4<f32>" | "vec4<u32>";
 
 export interface KBinding {
   readonly binding: number;
@@ -27,12 +27,18 @@ export interface KLocal {
 export type KPassName =
   | "VECTORIZE_VEC4"
   | "PACK_F16_SCALES"
+  | "PACK_F16_KVCACHE"
+  | "SUBGROUP_REDUCE"
   | "REGISTER_BLOCK_2ROWS"
   | "FUSE_GATE_UP_SWIGLU"
   | "FUSE_RESIDUAL_ADD"
   | "HOIST_SMEM_METADATA"
   | "SWIGLU_EXP_CLAMP"
   | "PARALLEL_TREE_REDUCE";
+
+export interface KernelOptOptions {
+  readonly hasSubgroups?: boolean;
+}
 
 export type KStmt =
   | { readonly op: "LET"; readonly dst: string; readonly type?: KType; readonly expr: string }
@@ -55,6 +61,7 @@ export interface KernelIR {
   readonly locals: readonly KLocal[];
   readonly usesQ4Helper?: boolean;
   readonly usesUnpackF16?: boolean;
+  readonly usesSubgroups?: boolean;
   readonly body: readonly KStmt[];
   readonly appliedPasses: readonly KPassName[];
 }
@@ -77,12 +84,14 @@ export interface CompiledKernelIR {
  * - `HOIST_SMEM_METADATA`: hoists top-K expert IDs/weights into workgroup SRAM
  * - `VECTORIZE_VEC4`: tags vec4<f32> vectorized memory paths
  */
-export function optimizeKernelIR(ir: KernelIR): KernelIR {
+export function optimizeKernelIR(ir: KernelIR, opts: KernelOptOptions = {}): KernelIR {
   const passes = new Set<KPassName>(ir.appliedPasses);
+  const useSubgroups = opts.hasSubgroups === true;
   let wgSize: [number, number, number] = [...ir.workgroupSize];
   let locals = [...ir.locals];
   let usesQ4Helper = ir.usesQ4Helper ?? false;
   let usesUnpackF16 = ir.usesUnpackF16 ?? false;
+  let usesSubgroups = ir.usesSubgroups ?? false;
 
   const hasVec4 = ir.bindings.some((b) => b.elemType === "vec4<f32>" || b.elemType === "vec4<u32>");
   if (hasVec4) passes.add("VECTORIZE_VEC4");
@@ -93,13 +102,19 @@ export function optimizeKernelIR(ir: KernelIR): KernelIR {
       usesUnpackF16 = true;
       passes.add("PACK_F16_SCALES");
       passes.add("REGISTER_BLOCK_2ROWS");
-      passes.add("PARALLEL_TREE_REDUCE");
       if (stmt.addResidualScale !== 0) passes.add("FUSE_RESIDUAL_ADD");
       wgSize = [16, 4, 1];
-      locals = [
-        { name: "smem0", elemType: "f32", count: 64 },
-        { name: "smem1", elemType: "f32", count: 64 },
-      ];
+      if (useSubgroups) {
+        usesSubgroups = true;
+        passes.add("SUBGROUP_REDUCE");
+        locals = [];
+      } else {
+        passes.add("PARALLEL_TREE_REDUCE");
+        locals = [
+          { name: "smem0", elemType: "f32", count: 64 },
+          { name: "smem1", elemType: "f32", count: 64 },
+        ];
+      }
       return { ...stmt, registerBlock2: true };
     }
     if (stmt.op === "Q4_MOE_GATE_UP_CORE") {
@@ -109,14 +124,20 @@ export function optimizeKernelIR(ir: KernelIR): KernelIR {
       passes.add("FUSE_GATE_UP_SWIGLU");
       passes.add("REGISTER_BLOCK_2ROWS");
       passes.add("SWIGLU_EXP_CLAMP");
-      passes.add("PARALLEL_TREE_REDUCE");
       wgSize = [16, 4, 1];
-      locals = [
-        { name: "smemG0", elemType: "f32", count: 64 },
-        { name: "smemU0", elemType: "f32", count: 64 },
-        { name: "smemG1", elemType: "f32", count: 64 },
-        { name: "smemU1", elemType: "f32", count: 64 },
-      ];
+      if (useSubgroups) {
+        usesSubgroups = true;
+        passes.add("SUBGROUP_REDUCE");
+        locals = [];
+      } else {
+        passes.add("PARALLEL_TREE_REDUCE");
+        locals = [
+          { name: "smemG0", elemType: "f32", count: 64 },
+          { name: "smemU0", elemType: "f32", count: 64 },
+          { name: "smemG1", elemType: "f32", count: 64 },
+          { name: "smemU1", elemType: "f32", count: 64 },
+        ];
+      }
       return { ...stmt, fusedSwiGlu: true, clampExp: true };
     }
     if (stmt.op === "Q4_MOE_DOWN_CORE") {
@@ -125,15 +146,24 @@ export function optimizeKernelIR(ir: KernelIR): KernelIR {
       passes.add("PACK_F16_SCALES");
       passes.add("REGISTER_BLOCK_2ROWS");
       passes.add("HOIST_SMEM_METADATA");
-      passes.add("PARALLEL_TREE_REDUCE");
       if (stmt.addResidualScale !== 0) passes.add("FUSE_RESIDUAL_ADD");
       wgSize = [16, 4, 1];
-      locals = [
-        { name: "smem0", elemType: "f32", count: 64 },
-        { name: "smem1", elemType: "f32", count: 64 },
-        { name: "eIdsSmem", elemType: "u32", count: stmt.topK },
-        { name: "eWtsSmem", elemType: "f32", count: stmt.topK },
-      ];
+      if (useSubgroups) {
+        usesSubgroups = true;
+        passes.add("SUBGROUP_REDUCE");
+        locals = [
+          { name: "eIdsSmem", elemType: "u32", count: stmt.topK },
+          { name: "eWtsSmem", elemType: "f32", count: stmt.topK },
+        ];
+      } else {
+        passes.add("PARALLEL_TREE_REDUCE");
+        locals = [
+          { name: "smem0", elemType: "f32", count: 64 },
+          { name: "smem1", elemType: "f32", count: 64 },
+          { name: "eIdsSmem", elemType: "u32", count: stmt.topK },
+          { name: "eWtsSmem", elemType: "f32", count: stmt.topK },
+        ];
+      }
       return { ...stmt, registerBlock2: true, hoistExpertsSmem: true };
     }
     if (stmt.op === "WARP_REDUCE_SUM") {
@@ -148,6 +178,7 @@ export function optimizeKernelIR(ir: KernelIR): KernelIR {
     locals,
     usesQ4Helper,
     usesUnpackF16,
+    usesSubgroups,
     body: newBody,
     appliedPasses: Array.from(passes),
   };
@@ -227,7 +258,17 @@ fn dotQ4BlockPair(qg: vec4<u32>, dg: f32, qu: vec4<u32>, du: f32, xBase: u32) ->
   return dotQ4Block2(qg, dg, -8.0 * dg, qu, du, -8.0 * du, xBase);
 }`;
 
-function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
+function emitSubgroupReduce16(vars: readonly string[], indent: string): string[] {
+  const out: string[] = [];
+  for (const st of [8, 4, 2, 1]) {
+    for (const v of vars) {
+      out.push(`${indent}${v} += subgroupShuffleDown(${v}, ${st}u);`);
+    }
+  }
+  return out;
+}
+
+function lowerStmts(stmts: readonly KStmt[], indent: string, useSubgroups = false): string[] {
   const lines: string[] = [];
   for (const s of stmts) {
     switch (s.op) {
@@ -251,16 +292,16 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
         break;
       case "IF":
         lines.push(`${indent}if (${s.cond}) {`);
-        lines.push(...lowerStmts(s.body, indent + "  "));
+        lines.push(...lowerStmts(s.body, indent + "  ", useSubgroups));
         if (s.elseBody) {
           lines.push(`${indent}} else {`);
-          lines.push(...lowerStmts(s.elseBody, indent + "  "));
+          lines.push(...lowerStmts(s.elseBody, indent + "  ", useSubgroups));
         }
         lines.push(`${indent}}`);
         break;
       case "FOR":
         lines.push(`${indent}for (var ${s.iter}: u32 = ${s.init}; ${s.cond}; ${s.step}) {`);
-        lines.push(...lowerStmts(s.body, indent + "  "));
+        lines.push(...lowerStmts(s.body, indent + "  ", useSubgroups));
         lines.push(`${indent}}`);
         break;
       case "WARP_REDUCE_SUM": {
@@ -275,18 +316,39 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
         const numBlocks = s.inDim / 32;
         const min0 = s.isQ4_1 ? `unpackF16At(mins[blk0 >> 1u], blk0)` : `(-8.0 * d0)`;
         const min1 = s.isQ4_1 ? `unpackF16At(mins[blk1 >> 1u], blk1)` : `(-8.0 * d1)`;
+        const val0 = useSubgroups ? `sum0` : `(smem0[rowBase] + smem0[rowBase + 1u])`;
+        const val1 = useSubgroups ? `sum1` : `(smem1[rowBase] + smem1[rowBase + 1u])`;
         const w0 =
           s.addResidualScale !== 0
-            ? `outY[row0] += (smem0[rowBase] + smem0[rowBase + 1u]) * ${s.addResidualScale};`
+            ? `outY[row0] += ${val0} * ${s.addResidualScale};`
             : s.outScale === 1
-              ? `outY[row0] = smem0[rowBase] + smem0[rowBase + 1u];`
-              : `outY[row0] = (smem0[rowBase] + smem0[rowBase + 1u]) * ${s.outScale};`;
+              ? `outY[row0] = ${val0};`
+              : `outY[row0] = ${val0} * ${s.outScale};`;
         const w1 =
           s.addResidualScale !== 0
-            ? `outY[row1] += (smem1[rowBase] + smem1[rowBase + 1u]) * ${s.addResidualScale};`
+            ? `outY[row1] += ${val1} * ${s.addResidualScale};`
             : s.outScale === 1
-              ? `outY[row1] = smem1[rowBase] + smem1[rowBase + 1u];`
-              : `outY[row1] = (smem1[rowBase] + smem1[rowBase + 1u]) * ${s.outScale};`;
+              ? `outY[row1] = ${val1};`
+              : `outY[row1] = ${val1} * ${s.outScale};`;
+        const reduceBlock = useSubgroups
+          ? [
+              ...emitSubgroupReduce16(["sum0", "sum1"], indent),
+              `${indent}if (lane == 0u) {`,
+              `${indent}  if (row0 < ${s.outDim}u) { ${w0} }`,
+              `${indent}  if (row1 < ${s.outDim}u) { ${w1} }`,
+              `${indent}}`,
+            ]
+          : [
+              `${indent}let sIdx: u32 = lid.y * 16u + lane;`,
+              `${indent}smem0[sIdx] = sum0; smem1[sIdx] = sum1;`,
+              `${indent}workgroupBarrier();`,
+              ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smem0", smem2: "smem1", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
+              `${indent}if (lane == 0u) {`,
+              `${indent}  let rowBase: u32 = lid.y * 16u;`,
+              `${indent}  if (row0 < ${s.outDim}u) { ${w0} }`,
+              `${indent}  if (row1 < ${s.outDim}u) { ${w1} }`,
+              `${indent}}`,
+            ];
         lines.push(
           `${indent}let wgFlat: u32 = wg_id.y * 4096u + wg_id.x;`,
           `${indent}let row0: u32 = wgFlat * 8u + lid.y * 2u;`,
@@ -312,21 +374,52 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
           `${indent}    sum0 += dotQ4Block(quants[blk0], d0, ${min0}, b * 8u);`,
           `${indent}  }`,
           `${indent}}`,
-          `${indent}let sIdx: u32 = lid.y * 16u + lane;`,
-          `${indent}smem0[sIdx] = sum0; smem1[sIdx] = sum1;`,
-          `${indent}workgroupBarrier();`,
-          ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smem0", smem2: "smem1", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
-          `${indent}if (lane == 0u) {`,
-          `${indent}  let rowBase: u32 = lid.y * 16u;`,
-          `${indent}  if (row0 < ${s.outDim}u) { ${w0} }`,
-          `${indent}  if (row1 < ${s.outDim}u) { ${w1} }`,
-          `${indent}}`,
+          ...reduceBlock,
         );
         break;
       }
       case "Q4_MOE_GATE_UP_CORE": {
         const numBlocks = s.inDim / 32;
         const blocksPerExpert = s.outDim * numBlocks;
+        const reduceBlock = useSubgroups
+          ? [
+              ...emitSubgroupReduce16(["sumG0", "sumU0", "sumG1", "sumU1"], indent),
+              `${indent}if (lane == 0u) {`,
+              `${indent}  let outOff: u32 = eSlot * ${s.outDim}u;`,
+              `${indent}  if (row0 < ${s.outDim}u) {`,
+              `${indent}    let silu0: f32 = select(0.0, sumG0 / (1.0 + exp(-max(sumG0, -40.0))), sumG0 > -40.0);`,
+              `${indent}    outY[outOff + row0] = silu0 * sumU0;`,
+              `${indent}  }`,
+              `${indent}  if (row1 < ${s.outDim}u) {`,
+              `${indent}    let silu1: f32 = select(0.0, sumG1 / (1.0 + exp(-max(sumG1, -40.0))), sumG1 > -40.0);`,
+              `${indent}    outY[outOff + row1] = silu1 * sumU1;`,
+              `${indent}  }`,
+              `${indent}}`,
+            ]
+          : [
+              `${indent}let sIdx: u32 = lid.y * 16u + lane;`,
+              `${indent}smemG0[sIdx] = sumG0; smemU0[sIdx] = sumU0;`,
+              `${indent}smemG1[sIdx] = sumG1; smemU1[sIdx] = sumU1;`,
+              `${indent}workgroupBarrier();`,
+              ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smemG0", smem2: "smemU0", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
+              ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smemG1", smem2: "smemU1", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
+              `${indent}if (lane == 0u) {`,
+              `${indent}  let rowBase: u32 = lid.y * 16u;`,
+              `${indent}  let outOff: u32 = eSlot * ${s.outDim}u;`,
+              `${indent}  if (row0 < ${s.outDim}u) {`,
+              `${indent}    let g0: f32 = smemG0[rowBase] + smemG0[rowBase + 1u];`,
+              `${indent}    let u0: f32 = smemU0[rowBase] + smemU0[rowBase + 1u];`,
+              `${indent}    let silu0: f32 = select(0.0, g0 / (1.0 + exp(-max(g0, -40.0))), g0 > -40.0);`,
+              `${indent}    outY[outOff + row0] = silu0 * u0;`,
+              `${indent}  }`,
+              `${indent}  if (row1 < ${s.outDim}u) {`,
+              `${indent}    let g1: f32 = smemG1[rowBase] + smemG1[rowBase + 1u];`,
+              `${indent}    let u1: f32 = smemU1[rowBase] + smemU1[rowBase + 1u];`,
+              `${indent}    let silu1: f32 = select(0.0, g1 / (1.0 + exp(-max(g1, -40.0))), g1 > -40.0);`,
+              `${indent}    outY[outOff + row1] = silu1 * u1;`,
+              `${indent}  }`,
+              `${indent}}`,
+            ];
         lines.push(
           `${indent}let row0: u32 = wg_id.x * 8u + lid.y * 2u;`,
           `${indent}let row1: u32 = row0 + 1u;`,
@@ -360,28 +453,7 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
           `${indent}    sumG0 += p0.x; sumU0 += p0.y;`,
           `${indent}  }`,
           `${indent}}`,
-          `${indent}let sIdx: u32 = lid.y * 16u + lane;`,
-          `${indent}smemG0[sIdx] = sumG0; smemU0[sIdx] = sumU0;`,
-          `${indent}smemG1[sIdx] = sumG1; smemU1[sIdx] = sumU1;`,
-          `${indent}workgroupBarrier();`,
-          ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smemG0", smem2: "smemU0", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
-          ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smemG1", smem2: "smemU1", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
-          `${indent}if (lane == 0u) {`,
-          `${indent}  let rowBase: u32 = lid.y * 16u;`,
-          `${indent}  let outOff: u32 = eSlot * ${s.outDim}u;`,
-          `${indent}  if (row0 < ${s.outDim}u) {`,
-          `${indent}    let g0: f32 = smemG0[rowBase] + smemG0[rowBase + 1u];`,
-          `${indent}    let u0: f32 = smemU0[rowBase] + smemU0[rowBase + 1u];`,
-          `${indent}    let silu0: f32 = select(0.0, g0 / (1.0 + exp(-max(g0, -40.0))), g0 > -40.0);`,
-          `${indent}    outY[outOff + row0] = silu0 * u0;`,
-          `${indent}  }`,
-          `${indent}  if (row1 < ${s.outDim}u) {`,
-          `${indent}    let g1: f32 = smemG1[rowBase] + smemG1[rowBase + 1u];`,
-          `${indent}    let u1: f32 = smemU1[rowBase] + smemU1[rowBase + 1u];`,
-          `${indent}    let silu1: f32 = select(0.0, g1 / (1.0 + exp(-max(g1, -40.0))), g1 > -40.0);`,
-          `${indent}    outY[outOff + row1] = silu1 * u1;`,
-          `${indent}  }`,
-          `${indent}}`,
+          ...reduceBlock,
         );
         break;
       }
@@ -391,14 +463,35 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
         const xVecStride = s.inDim / 4;
         const min0 = s.isQ4_1 ? `unpackF16At(mins[blk0 >> 1u], blk0)` : `(-8.0 * d0)`;
         const min1 = s.isQ4_1 ? `unpackF16At(mins[blk1 >> 1u], blk1)` : `(-8.0 * d1)`;
+        const val0 = useSubgroups ? `sum0` : `(smem0[rowBase] + smem0[rowBase + 1u])`;
+        const val1 = useSubgroups ? `sum1` : `(smem1[rowBase] + smem1[rowBase + 1u])`;
         const w0 =
           s.addResidualScale !== 0
-            ? `outY[row0] += (smem0[rowBase] + smem0[rowBase + 1u]) * ${s.addResidualScale};`
-            : `outY[row0] = smem0[rowBase] + smem0[rowBase + 1u];`;
+            ? `outY[row0] += ${val0} * ${s.addResidualScale};`
+            : `outY[row0] = ${val0};`;
         const w1 =
           s.addResidualScale !== 0
-            ? `outY[row1] += (smem1[rowBase] + smem1[rowBase + 1u]) * ${s.addResidualScale};`
-            : `outY[row1] = smem1[rowBase] + smem1[rowBase + 1u];`;
+            ? `outY[row1] += ${val1} * ${s.addResidualScale};`
+            : `outY[row1] = ${val1};`;
+        const reduceBlock = useSubgroups
+          ? [
+              ...emitSubgroupReduce16(["sum0", "sum1"], indent),
+              `${indent}if (lane == 0u) {`,
+              `${indent}  if (row0 < ${s.outDim}u) { ${w0} }`,
+              `${indent}  if (row1 < ${s.outDim}u) { ${w1} }`,
+              `${indent}}`,
+            ]
+          : [
+              `${indent}let sIdx: u32 = lid.y * 16u + lane;`,
+              `${indent}smem0[sIdx] = sum0; smem1[sIdx] = sum1;`,
+              `${indent}workgroupBarrier();`,
+              ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smem0", smem2: "smem1", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
+              `${indent}if (lane == 0u) {`,
+              `${indent}  let rowBase: u32 = lid.y * 16u;`,
+              `${indent}  if (row0 < ${s.outDim}u) { ${w0} }`,
+              `${indent}  if (row1 < ${s.outDim}u) { ${w1} }`,
+              `${indent}}`,
+            ];
         lines.push(
           `${indent}let flatTid: u32 = lid.y * 16u + lid.x;`,
           `${indent}if (flatTid < ${s.topK}u) { eIdsSmem[flatTid] = expertIds[flatTid]; eWtsSmem[flatTid] = expertWeights[flatTid]; }`,
@@ -438,15 +531,7 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
           `${indent}    sum0 += eW * eSum0;`,
           `${indent}  }`,
           `${indent}}`,
-          `${indent}let sIdx: u32 = lid.y * 16u + lane;`,
-          `${indent}smem0[sIdx] = sum0; smem1[sIdx] = sum1;`,
-          `${indent}workgroupBarrier();`,
-          ...lowerStmts([{ op: "WARP_REDUCE_SUM", smem: "smem0", smem2: "smem1", lane: "lane", sIdx: "sIdx", lanes: 16 }], indent),
-          `${indent}if (lane == 0u) {`,
-          `${indent}  let rowBase: u32 = lid.y * 16u;`,
-          `${indent}  if (row0 < ${s.outDim}u) { ${w0} }`,
-          `${indent}  if (row1 < ${s.outDim}u) { ${w1} }`,
-          `${indent}}`,
+          ...reduceBlock,
         );
         break;
       }
@@ -458,6 +543,9 @@ function lowerStmts(stmts: readonly KStmt[], indent: string): string[] {
 /** Lower an optimized `KernelIR` program directly to WGSL source code. */
 export function lowerKernelIRToWGSL(ir: KernelIR): string {
   const out: string[] = [];
+  if (ir.usesSubgroups) {
+    out.push("enable subgroups;", "");
+  }
   for (const b of ir.bindings) {
     out.push(`@group(0) @binding(${b.binding}) var<storage, ${b.access}> ${b.name}: array<${b.elemType}>;`);
   }
@@ -476,7 +564,7 @@ export function lowerKernelIRToWGSL(ir: KernelIR): string {
     `  @builtin(local_invocation_id) lid: vec3<u32>,`,
     `  @builtin(global_invocation_id) gid: vec3<u32>`,
     `) {`,
-    ...lowerStmts(ir.body, "  "),
+    ...lowerStmts(ir.body, "  ", ir.usesSubgroups === true),
     `}`,
   );
   return out.join("\n");
@@ -570,8 +658,8 @@ export function formatKernelIR(ir: KernelIR): string {
 }
 
 /** Full compilation pipeline: KernelIR -> optimizeKernelIR() -> lowerKernelIRToWGSL() + formatted IR. */
-export function compileKernelIR(rawIR: KernelIR): CompiledKernelIR {
-  const optimizedIR = optimizeKernelIR(rawIR);
+export function compileKernelIR(rawIR: KernelIR, opts: KernelOptOptions = {}): CompiledKernelIR {
+  const optimizedIR = optimizeKernelIR(rawIR, opts);
   return {
     rawIR,
     optimizedIR,

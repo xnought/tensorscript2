@@ -24,7 +24,7 @@
     </td>
     <td width="50%" align="center">
       <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">Sparse MoE Chat</a> (<a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">OLMoE-1B-7B</a> &amp; <a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">Granite-3.1</a>)</b><br/>
-      <sub>64×Top-8 MoE (132 tok/s) &amp; 32×Top-8 MoE (286 tok/s) · live expert routing</sub><br/><br/>
+      <sub>64×Top-8 MoE (173 tok/s) &amp; 32×Top-8 MoE (318 tok/s) · live expert routing</sub><br/><br/>
       <a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe"><img src="assets/moe-chat-demo.gif" alt="MoE Chat live WebGPU inference with expert routing" width="100%" /></a>
     </td>
   </tr>
@@ -51,8 +51,9 @@ Measured on Apple Silicon (live Chromium WebGPU, hardware `timestamp-query`):
 | Workload | Config | Speed | GPU Time | VRAM |
 |---|---|---:|---:|---:|
 | **3D Gaussian Splatting** (`train`) | 32,768 splats · 32 views · 512×284 | **121.5 steps/s** | **4.9 ms / step** | ~120 MB |
-| **Granite-3.1-1B-A400M** (MoE `Q4_0`) | 24L · 32 experts Top-8 (400M active) | **286.1 tok/s** | **2.84 ms / tok** | 0.80 GiB |
-| **OLMoE-1B-7B-0125** (MoE `Q4_0`) | 16L · 64 experts Top-8 (1.3B active) | **132.4 tok/s** | **5.53 ms / tok** | 3.83 GiB |
+| **Granite-3.1-1B-A400M** (MoE `Q4_0`) | 24L · 32 experts Top-8 (400M active) | **318.4 tok/s** | **2.66 ms / tok** | 0.75 GiB |
+| **OLMoE-1B-7B-0125** (MoE `Q4_0`) | 16L · 64 experts Top-8 (1.3B active) | **172.6 tok/s** | **5.22 ms / tok** | 3.70 GiB |
+| **Tiled `vec4` Matmul** (`1024 × 1024`) | `64×128×16` · `8×8` register upcast | **2.98 TF/s** | **0.72 ms** | — |
 | **Fused Elementwise JIT** (`Q2`) | 4M elements · 4 fused ops | **320 GB/s** | — | — |
 
 ---

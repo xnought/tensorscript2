@@ -248,9 +248,10 @@ export class LlmEngine {
     this.posBuf = alloc(4);
 
     // Compile all kernels through KernelIR -> optimizeKernelIR() -> lowerKernelIRToWGSL()
+    const irOpts = { hasSubgroups: this.ctx.hasSubgroups };
     this.irRmsNorm = compileRmsNormIR(dim, this.config.rmsEps);
-    this.irWqkv = compileQ4GemvIR("Q4_FUSED_QKV", dim, qDim + 2 * kvDim, false);
-    this.irWoRes = compileQ4GemvIR("Q4_OUT_RESIDUAL", qDim, dim, false, 1.0, this.config.residualScale);
+    this.irWqkv = compileQ4GemvIR("Q4_FUSED_QKV", dim, qDim + 2 * kvDim, false, 1.0, 0.0, irOpts);
+    this.irWoRes = compileQ4GemvIR("Q4_OUT_RESIDUAL", qDim, dim, false, 1.0, this.config.residualScale, irOpts);
     if (this.config.fullVectorQkNorm) {
       const wgsl = buildFullQkRmsNormWGSL(qDim, kvDim, this.config.rmsEps);
       this.irFullQkNorm = wrapCustomIR("FULL_QK_RMSNORM", [256, 1, 1], wgsl, ["VECTORIZE_VEC4", "PARALLEL_TREE_REDUCE"], [
@@ -268,24 +269,27 @@ export class LlmEngine {
       this.config.hasQkNorm && !this.config.fullVectorQkNorm,
       this.config.useNeoXRope,
       true,
+      true,
     );
     this.irQkRope = wrapCustomIR(
       this.config.hasQkNorm && !this.config.fullVectorQkNorm ? "QK_NORM_ROPE_KV" : "ROPE_KV_WRITE",
       [headDim, 1, 1],
       ropeWgsl,
-      ["HOIST_SMEM_METADATA"],
+      ["HOIST_SMEM_METADATA", "PACK_F16_KVCACHE"],
       [
         `ROPE.${this.config.useNeoXRope ? "neox_split_half" : "interleaved"} [heads=${nHeads}/${nKvHeads}, headDim=${headDim}, base=${this.config.ropeFreqBase}]`,
-        `SCATTER kCache[kvH, posBuf[0], :], vCache[kvH, posBuf[0], :]`,
+        `SCATTER.f16x2 kCache[kvH, posBuf[0], :], vCache[kvH, posBuf[0], :]`,
       ],
     );
-    this.irGqa = compileGqaDecodeIR(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale);
+    this.irGqa = compileGqaDecodeIR(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale, true);
     this.irLmHead = compileQ4GemvIR(
       "Q4_LM_HEAD",
       dim,
       vocabSize,
       this.lmHead.isQ4_1,
       1.0 / this.config.logitScale,
+      0.0,
+      irOpts,
     );
     this.irArgmax = compileArgmaxIR(vocabSize);
 
@@ -302,9 +306,9 @@ export class LlmEngine {
           `STORE outIds[0..${topK - 1}], outWeights[0..${topK - 1}]`,
         ],
       );
-      this.irMoeGateUpSwiGlu = compileQ4MoeGateUpSwiGluIR(dim, ffnDim);
-      this.irMoeDownResQ4_0 = compileQ4MoeDownIR(ffnDim, dim, topK, false, this.config.residualScale);
-      this.irMoeDownResQ4_1 = compileQ4MoeDownIR(ffnDim, dim, topK, true, this.config.residualScale);
+      this.irMoeGateUpSwiGlu = compileQ4MoeGateUpSwiGluIR(dim, ffnDim, irOpts);
+      this.irMoeDownResQ4_0 = compileQ4MoeDownIR(ffnDim, dim, topK, false, this.config.residualScale, irOpts);
+      this.irMoeDownResQ4_1 = compileQ4MoeDownIR(ffnDim, dim, topK, true, this.config.residualScale, irOpts);
     } else {
       const guWgsl = buildQ4GateUpSwiGluWGSL(dim, ffnDim);
       this.irGateUpSwiGlu = wrapCustomIR(
@@ -314,8 +318,8 @@ export class LlmEngine {
         ["PACK_F16_SCALES", "FUSE_GATE_UP_SWIGLU", "SWIGLU_EXP_CLAMP"],
         [`FUSED Q4_GEMV(gate, up) -> SWIGLU_CLAMP -> outY[0..${ffnDim - 1}]`],
       );
-      this.irDownResQ4_0 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, false, 1.0, this.config.residualScale);
-      this.irDownResQ4_1 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, true, 1.0, this.config.residualScale);
+      this.irDownResQ4_0 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, false, 1.0, this.config.residualScale, irOpts);
+      this.irDownResQ4_1 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, true, 1.0, this.config.residualScale, irOpts);
     }
 
     this.buildTokenDispatchPlan();
@@ -513,7 +517,8 @@ export class LlmEngine {
           wDownExps: isMoe ? await loadQ4Tensor(`${pfx}.ffn_down_exps.weight`) : null,
         });
 
-        const kvBytes = nKvHeads * maxSeq * headDim * 4;
+        // f16-packed KV-cache (2× f16 per u32 -> 50% less VRAM & 2× less KV bandwidth!)
+        const kvBytes = nKvHeads * maxSeq * (headDim / 2) * 4;
         kCaches.push(alloc(kvBytes));
         vCaches.push(alloc(kvBytes));
       }

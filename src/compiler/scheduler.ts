@@ -1,4 +1,10 @@
-import { MOVEMENT_OPS, Op, REDUCE_OPS, type UOp } from "../ir/uop.js";
+import { MOVEMENT_OPS, numel, Op, REDUCE_OPS, type UOp } from "../ir/uop.js";
+
+export interface FusedSoftmaxMeta {
+  readonly input: UOp;
+  readonly axisSize: number;
+  readonly outerSize: number;
+}
 
 export interface KernelPlan {
   /** The UOp whose output this kernel computes and writes to a buffer. */
@@ -9,6 +15,8 @@ export interface KernelPlan {
   readonly isOutput: boolean;
   /** KernelPlan indices whose temporary output buffers can be freed right after this kernel runs. */
   freeAfter: number[];
+  /** Present when this kernel is a fused single-pass last-axis Softmax. */
+  readonly fusedSoftmax?: FusedSoftmaxMeta;
 }
 
 export interface SchedulePlan {
@@ -72,10 +80,73 @@ export function scheduleGraph(
     }
   }
 
-  // Helper: check if backward slice of `u` (stopping at realized nodes) contains a REDUCE
+  // 1b. Detect fused last-axis Softmax patterns:
+  //   DIV(e, EXPAND(REDUCE_SUM(e, [last]))) where e = EXP(SUB(x, EXPAND(REDUCE_MAX(x, [last]))))
+  // Fuses 3 kernels (REDUCE_MAX -> REDUCE_SUM -> DIV) into 1 single workgroup-local Softmax kernel!
+  const fusedSoftmaxMap = new Map<number, { meta: FusedSoftmaxMeta; skipIds: Set<number> }>();
+  for (const u of postOrder) {
+    if (u.op !== Op.DIV) continue;
+    const e = u.src[0]!;
+    const expS = u.src[1]!;
+    if (e.op !== Op.EXP || expS.op !== Op.EXPAND) continue;
+    const s = expS.src[0]!;
+    if (s.op !== Op.REDUCE_ADD || s.src[0]!.id !== e.id) continue;
+    const sub = e.src[0]!;
+    if (sub.op !== Op.SUB) continue;
+    const x = sub.src[0]!;
+    const expM = sub.src[1]!;
+    if (expM.op !== Op.EXPAND) continue;
+    const m = expM.src[0]!;
+    if (m.op !== Op.REDUCE_MAX || m.src[0]!.id !== x.id) continue;
+
+    const lastAxis = x.shape.length - 1;
+    if (lastAxis < 0) continue;
+    const mAxes = (m.arg as { axes: number[] }).axes;
+    const sAxes = (s.arg as { axes: number[] }).axes;
+    if (mAxes.length !== 1 || mAxes[0] !== lastAxis) continue;
+    if (sAxes.length !== 1 || sAxes[0] !== lastAxis) continue;
+    const axisSize = x.shape[lastAxis]!;
+    if (axisSize < 16) continue;
+
+    // Ensure intermediates (m, expM, sub, e, s, expS) are not requested roots or consumed externally
+    const internalIds = new Set<number>([m.id, expM.id, sub.id, e.id, s.id, expS.id]);
+    let leaked = false;
+    for (const id of internalIds) {
+      if (rootIds.has(id)) {
+        leaked = true;
+        break;
+      }
+      const cons = consumers.get(id) ?? [];
+      for (const c of cons) {
+        if (c.id !== u.id && !internalIds.has(c.id)) {
+          leaked = true;
+          break;
+        }
+      }
+      if (leaked) break;
+    }
+    if (leaked) continue;
+
+    // Match! Realize `u` (fused softmax output) and `x` (input buffer)
+    realized.add(u.id);
+    if (x.op !== Op.BUFFER) realized.add(x.id);
+    fusedSoftmaxMap.set(u.id, {
+      meta: { input: x, axisSize, outerSize: numel(x.shape) / axisSize },
+      skipIds: internalIds,
+    });
+  }
+
+  // Collect all internal nodes absorbed into fused softmax kernels so Rule 2 skips them
+  const softmaxAbsorbed = new Set<number>();
+  for (const entry of fusedSoftmaxMap.values()) {
+    for (const id of entry.skipIds) softmaxAbsorbed.add(id);
+  }
+
+  // Helper: check if backward slice of `u` (stopping at realized nodes) contains a REDUCE or MATMUL
   const sliceInfo = (start: UOp) => {
     const bufs = new Set<number>();
     let hasReduce = false;
+    let hasMatmul = false;
     const seen = new Set<number>();
     const walk = (n: UOp, isRoot: boolean) => {
       if (seen.has(n.id)) return;
@@ -84,31 +155,42 @@ export function scheduleGraph(
         bufs.add(n.id);
         return;
       }
-      if (REDUCE_OPS.has(n.op) || n.op === Op.MATMUL) hasReduce = true;
+      if (REDUCE_OPS.has(n.op)) hasReduce = true;
+      if (n.op === Op.MATMUL) {
+        hasReduce = true;
+        hasMatmul = true;
+      }
       for (const s of n.src) walk(s, false);
     };
     walk(start, true);
-    return { bufs, hasReduce };
+    return { bufs, hasReduce, hasMatmul };
   };
 
   // 2. Apply Rule 2 (broadcast-after-reduce, nested reduce, movement-after-matmul, expensive diamonds)
   // Track whether a node has an unrealized REDUCE/MATMUL in its current kernel slice
   const hasUpstreamReduce = new Map<number, boolean>();
   for (const u of postOrder) {
+    if (softmaxAbsorbed.has(u.id) || fusedSoftmaxMap.has(u.id)) {
+      hasUpstreamReduce.set(u.id, false);
+      continue;
+    }
     const upstreamRed = u.src.some(
       (s) =>
         !realized.has(s.id) &&
         (REDUCE_OPS.has(s.op) || s.op === Op.MATMUL || hasUpstreamReduce.get(s.id)),
     );
 
-    // Even if `u` is a realized root, a movement op (PERMUTE/RESHAPE/EXPAND/PAD/SHRINK)
-    // cannot be fused as an epilogue of MATMUL or broadcast-after-reduce!
+    // A movement op (PERMUTE/EXPAND/PAD/SHRINK, or RESHAPE after MATMUL) cannot be fused as an epilogue!
+    // Pure RESHAPE after REDUCE (e.g. squeezing size-1 dim in sum(axis=-1)) keeps the exact flat index and fuses cleanly!
     if (MOVEMENT_OPS.has(u.op) && upstreamRed) {
       const s = u.src[0]!;
-      if (u.op === Op.EXPAND || sliceInfo(s).hasReduce) {
-        if (!realized.has(s.id)) realized.add(s.id);
-        hasUpstreamReduce.set(u.id, false);
-        continue;
+      const info = sliceInfo(s);
+      if (u.op !== Op.RESHAPE || info.hasMatmul) {
+        if (u.op === Op.EXPAND || info.hasReduce) {
+          if (!realized.has(s.id)) realized.add(s.id);
+          hasUpstreamReduce.set(u.id, false);
+          continue;
+        }
       }
     }
 
@@ -221,7 +303,21 @@ export function scheduleGraph(
   const kernelIndexByUOp = new Map<number, number>();
 
   for (const u of postOrder) {
-    if (!realized.has(u.id) || u.op === Op.BUFFER) continue;
+    if (!realized.has(u.id) || u.op === Op.BUFFER || softmaxAbsorbed.has(u.id)) continue;
+
+    const sm = fusedSoftmaxMap.get(u.id);
+    if (sm) {
+      const idx = kernels.length;
+      kernelIndexByUOp.set(u.id, idx);
+      kernels.push({
+        root: u,
+        inputs: [sm.meta.input],
+        isOutput: rootIds.has(u.id),
+        freeAfter: [],
+        fusedSoftmax: sm.meta,
+      });
+      continue;
+    }
 
     // Collect distinct realized inputs in deterministic order
     const inputs: UOp[] = [];

@@ -10,6 +10,7 @@ import {
   compileKernelIR,
   type KBinding,
   type KernelIR,
+  type KernelOptOptions,
   type KPassName,
 } from "../ir/kernelIr.js";
 
@@ -20,6 +21,7 @@ export function compileQ4GemvIR(
   isQ4_1: boolean,
   outScale = 1.0,
   addResidualScale = 0.0,
+  opts?: KernelOptOptions,
 ): CompiledKernelIR {
   const bindings: KBinding[] = [
     { binding: 0, name: "outY", access: "read_write", elemType: "f32" },
@@ -46,10 +48,14 @@ export function compileQ4GemvIR(
       },
     ],
   };
-  return compileKernelIR(raw);
+  return compileKernelIR(raw, opts);
 }
 
-export function compileQ4MoeGateUpSwiGluIR(inDim: number, outDim: number): CompiledKernelIR {
+export function compileQ4MoeGateUpSwiGluIR(
+  inDim: number,
+  outDim: number,
+  opts?: KernelOptOptions,
+): CompiledKernelIR {
   const raw: KernelIR = {
     name: "MOE_GATE_UP_SWIGLU",
     workgroupSize: [32, 4, 1],
@@ -69,7 +75,7 @@ export function compileQ4MoeGateUpSwiGluIR(inDim: number, outDim: number): Compi
     appliedPasses: [],
     body: [{ op: "Q4_MOE_GATE_UP_CORE", inDim, outDim, fusedSwiGlu: false, clampExp: false }],
   };
-  return compileKernelIR(raw);
+  return compileKernelIR(raw, opts);
 }
 
 export function compileQ4MoeDownIR(
@@ -78,6 +84,7 @@ export function compileQ4MoeDownIR(
   topK: number,
   isQ4_1: boolean,
   addResidualScale = 0.0,
+  opts?: KernelOptOptions,
 ): CompiledKernelIR {
   const bindings: KBinding[] = [
     { binding: 0, name: "outY", access: "read_write", elemType: "f32" },
@@ -107,7 +114,7 @@ export function compileQ4MoeDownIR(
       },
     ],
   };
-  return compileKernelIR(raw);
+  return compileKernelIR(raw, opts);
 }
 
 export function compileRmsNormIR(dim: number, eps: number): CompiledKernelIR {
@@ -215,17 +222,22 @@ export function compileGqaDecodeIR(
   headDim: number,
   maxSeq: number,
   attnScale: number,
+  packF16Kv = false,
 ): CompiledKernelIR {
   const groupSize = nHeads / nKvHeads;
   const headDim4 = headDim / 4;
+  const kvElemType = packF16Kv ? ("vec2<u32>" as const) : ("vec4<f32>" as const);
+  const passes: KPassName[] = packF16Kv
+    ? ["HOIST_SMEM_METADATA", "PACK_F16_KVCACHE", "PARALLEL_TREE_REDUCE"]
+    : ["HOIST_SMEM_METADATA", "PARALLEL_TREE_REDUCE"];
   return compileKernelIR({
     name: "GQA_ATTN_DECODE",
     workgroupSize: [64, 1, 1],
     bindings: [
       { binding: 0, name: "outAttn", access: "read_write", elemType: "vec4<f32>" },
       { binding: 1, name: "qBuf", access: "read", elemType: "vec4<f32>" },
-      { binding: 2, name: "kCache", access: "read", elemType: "vec4<f32>" },
-      { binding: 3, name: "vCache", access: "read", elemType: "vec4<f32>" },
+      { binding: 2, name: "kCache", access: "read", elemType: kvElemType },
+      { binding: 3, name: "vCache", access: "read", elemType: kvElemType },
       { binding: 4, name: "posBuf", access: "read", elemType: "u32" },
     ],
     locals: [
@@ -233,7 +245,7 @@ export function compileGqaDecodeIR(
       { name: "scores", elemType: "f32", count: maxSeq },
       { name: "smem", elemType: "f32", count: 64 },
     ],
-    appliedPasses: ["HOIST_SMEM_METADATA", "PARALLEL_TREE_REDUCE"],
+    appliedPasses: passes,
     body: [
       { op: "LET", dst: "h", type: "u32", expr: "wg_id.x" },
       { op: "LET", dst: "kvH", type: "u32", expr: `h / ${groupSize}u` },
@@ -259,7 +271,17 @@ export function compileGqaDecodeIR(
             init: "0u",
             cond: `d < ${headDim4}u`,
             step: "d++",
-            body: [{ op: "ASSIGN", lhs: "dotVal", rhs: "dot(qSmem[d], kCache[kOff4 + d])", compound: "+=" }],
+            body: packF16Kv
+              ? [
+                  { op: "LET", dst: "kp", type: "vec2<u32>", expr: "kCache[kOff4 + d]" },
+                  {
+                    op: "ASSIGN",
+                    lhs: "dotVal",
+                    rhs: "dot(qSmem[d], vec4<f32>(unpack2x16float(kp.x), unpack2x16float(kp.y)))",
+                    compound: "+=",
+                  },
+                ]
+              : [{ op: "ASSIGN", lhs: "dotVal", rhs: "dot(qSmem[d], kCache[kOff4 + d])", compound: "+=" }],
           },
           { op: "LET", dst: "sc", type: "f32", expr: `dotVal * ${attnScale}` },
           { op: "ASSIGN", lhs: "scores[t]", rhs: "sc" },
@@ -318,7 +340,17 @@ export function compileGqaDecodeIR(
             init: "0u",
             cond: "t < seqLen",
             step: "t++",
-            body: [{ op: "ASSIGN", lhs: "acc", rhs: `(scores[t] * invSum) * vCache[kvBase4 + t * ${headDim4}u + tid]`, compound: "+=" }],
+            body: packF16Kv
+              ? [
+                  { op: "LET", dst: "vp", type: "vec2<u32>", expr: `vCache[kvBase4 + t * ${headDim4}u + tid]` },
+                  {
+                    op: "ASSIGN",
+                    lhs: "acc",
+                    rhs: "(scores[t] * invSum) * vec4<f32>(unpack2x16float(vp.x), unpack2x16float(vp.y))",
+                    compound: "+=",
+                  },
+                ]
+              : [{ op: "ASSIGN", lhs: "acc", rhs: `(scores[t] * invSum) * vCache[kvBase4 + t * ${headDim4}u + tid]`, compound: "+=" }],
           },
           { op: "ASSIGN", lhs: "outAttn[qBase4 + tid]", rhs: "acc" },
         ],
@@ -1070,6 +1102,7 @@ export function buildQkRopeKvWriteWGSL(
   hasQkNorm: boolean,
   useNeoXRope: boolean,
   packedQkv = false,
+  packF16Kv = false,
 ): string {
   const half = headDim / 2;
   const qDim = nHeads * headDim;
@@ -1123,6 +1156,46 @@ export function buildQkRopeKvWriteWGSL(
   let rotVal: f32 = select(x0 * s + x1 * c, x0 * c - x1 * s, isEven);`;
 
   if (packedQkv) {
+    if (packF16Kv) {
+      return `
+@group(0) @binding(0) var<storage, read_write> qkvBuf: array<f32>;
+@group(0) @binding(1) var<storage, read_write> kCache: array<u32>;
+@group(0) @binding(2) var<storage, read_write> vCache: array<u32>;
+@group(0) @binding(3) var<storage, read> posBuf: array<u32>;
+${normBindings}
+
+var<workgroup> smem: array<f32, ${headDim}>;
+
+@compute @workgroup_size(${headDim})
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let headIdx: u32 = wg_id.x;
+  let d: u32 = lid.x;
+  let isQ: bool = headIdx < ${nHeads}u;
+  let pos: u32 = posBuf[0];
+
+  var v: f32 = qkvBuf[headIdx * ${headDim}u + d];
+  ${qNormBlock}
+  ${ropeBlock}
+
+  workgroupBarrier();
+  if (isQ) {
+    qkvBuf[headIdx * ${headDim}u + d] = rotVal;
+  } else {
+    smem[d] = rotVal;
+    workgroupBarrier();
+    if ((d & 1u) == 0u) {
+      let kvH: u32 = headIdx - ${nHeads}u;
+      let cacheOff: u32 = (kvH * ${maxSeq}u + pos) * ${half}u + (d >> 1u);
+      kCache[cacheOff] = pack2x16float(vec2<f32>(smem[d], smem[d + 1u]));
+      let vOff: u32 = ${qDim + kvDim}u + kvH * ${headDim}u + d;
+      vCache[cacheOff] = pack2x16float(vec2<f32>(qkvBuf[vOff], qkvBuf[vOff + 1u]));
+    }
+  }
+}`;
+    }
     return `
 @group(0) @binding(0) var<storage, read_write> qkvBuf: array<f32>;
 @group(0) @binding(1) var<storage, read_write> kCache: array<f32>;

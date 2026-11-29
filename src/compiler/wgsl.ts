@@ -148,6 +148,115 @@ export function compileKernelToWGSL(
   plan: KernelPlan,
   config: KernelConfig = {},
 ): CompiledKernel {
+  // =========================================================================
+  // CASE -1: Fused Single-Kernel Workgroup Softmax (3 kernels -> 1 kernel!)
+  // =========================================================================
+  if (plan.fusedSoftmax) {
+    const { axisSize, outerSize } = plan.fusedSoftmax;
+    const useV4 = axisSize % 4 === 0;
+    const len = useV4 ? axisSize / 4 : axisSize;
+    const WG = len >= 256 ? 256 : len >= 128 ? 128 : len >= 64 ? 64 : 32;
+    const { workgroups, wrapped } = computeGrid(outerSize);
+    const rowDecl = wrapped
+      ? `let row: u32 = workgroup_id.y * ${MAX_WG_PER_DIM}u + workgroup_id.x;`
+      : `let row: u32 = workgroup_id.x;`;
+    const cacheInSmem = axisSize <= 2048;
+
+    if (useV4 && cacheInSmem) {
+      const wgsl = [
+        `@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;`,
+        `@group(0) @binding(1) var<storage, read> in_0: array<vec4<f32>>;`,
+        `var<workgroup> rowBuf: array<vec4<f32>, ${len}>;`,
+        `var<workgroup> smem: array<f32, ${WG}>;`,
+        ``,
+        `@compute @workgroup_size(${WG})`,
+        `fn main(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>) {`,
+        `  ${rowDecl}`,
+        `  if (row >= ${outerSize}u) { return; }`,
+        `  let lid: u32 = local_id.x;`,
+        `  let base: u32 = row * ${len}u;`,
+        `  var localMax: f32 = -3.402823466e+38;`,
+        `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+        `    let v: vec4<f32> = in_0[base + i];`,
+        `    rowBuf[i] = v;`,
+        `    localMax = max(localMax, max(max(v.x, v.y), max(v.z, v.w)));`,
+        `  }`,
+        `  smem[lid] = localMax;`,
+        `  workgroupBarrier();`,
+        `  for (var st: u32 = ${WG / 2}u; st > 0u; st >>= 1u) {`,
+        `    if (lid < st) { smem[lid] = max(smem[lid], smem[lid + st]); }`,
+        `    workgroupBarrier();`,
+        `  }`,
+        `  let maxV: vec4<f32> = vec4<f32>(smem[0]);`,
+        `  var localSum: f32 = 0.0;`,
+        `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+        `    let e: vec4<f32> = exp(rowBuf[i] - maxV);`,
+        `    rowBuf[i] = e;`,
+        `    localSum += (e.x + e.y) + (e.z + e.w);`,
+        `  }`,
+        `  smem[lid] = localSum;`,
+        `  workgroupBarrier();`,
+        `  for (var st: u32 = ${WG / 2}u; st > 0u; st >>= 1u) {`,
+        `    if (lid < st) { smem[lid] += smem[lid + st]; }`,
+        `    workgroupBarrier();`,
+        `  }`,
+        `  let invSum: vec4<f32> = vec4<f32>(1.0 / smem[0]);`,
+        `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+        `    out[base + i] = rowBuf[i] * invSum;`,
+        `  }`,
+        `}`,
+      ].join("\n");
+      return { key: wgsl, wgsl, workgroups, label: `softmax_v4_smem_${outerSize}x${axisSize}` };
+    }
+
+    const elemT = useV4 ? "vec4<f32>" : "f32";
+    const maxExpr = useV4 ? "max(max(v.x, v.y), max(v.z, v.w))" : "v";
+    const sumExpr = useV4 ? "((e.x + e.y) + (e.z + e.w))" : "e";
+    const subMax = useV4 ? "vec4<f32>(maxVal)" : "maxVal";
+    const mulInv = useV4 ? "vec4<f32>(invSum)" : "invSum";
+    const wgsl = [
+      `@group(0) @binding(0) var<storage, read_write> out: array<${elemT}>;`,
+      `@group(0) @binding(1) var<storage, read> in_0: array<${elemT}>;`,
+      `var<workgroup> smem: array<f32, ${WG}>;`,
+      ``,
+      `@compute @workgroup_size(${WG})`,
+      `fn main(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>) {`,
+      `  ${rowDecl}`,
+      `  if (row >= ${outerSize}u) { return; }`,
+      `  let lid: u32 = local_id.x;`,
+      `  let base: u32 = row * ${len}u;`,
+      `  var localMax: f32 = -3.402823466e+38;`,
+      `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+      `    let v: ${elemT} = in_0[base + i];`,
+      `    localMax = max(localMax, ${maxExpr});`,
+      `  }`,
+      `  smem[lid] = localMax;`,
+      `  workgroupBarrier();`,
+      `  for (var st: u32 = ${WG / 2}u; st > 0u; st >>= 1u) {`,
+      `    if (lid < st) { smem[lid] = max(smem[lid], smem[lid + st]); }`,
+      `    workgroupBarrier();`,
+      `  }`,
+      `  let maxVal: f32 = smem[0];`,
+      `  var localSum: f32 = 0.0;`,
+      `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+      `    let e: ${elemT} = exp(in_0[base + i] - ${subMax});`,
+      `    localSum += ${sumExpr};`,
+      `  }`,
+      `  smem[lid] = localSum;`,
+      `  workgroupBarrier();`,
+      `  for (var st: u32 = ${WG / 2}u; st > 0u; st >>= 1u) {`,
+      `    if (lid < st) { smem[lid] += smem[lid + st]; }`,
+      `    workgroupBarrier();`,
+      `  }`,
+      `  let invSum: f32 = 1.0 / smem[0];`,
+      `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+      `    out[base + i] = exp(in_0[base + i] - ${subMax}) * ${mulInv};`,
+      `  }`,
+      `}`,
+    ].join("\n");
+    return { key: wgsl, wgsl, workgroups, label: `softmax_${useV4 ? "v4" : "f32"}_${outerSize}x${axisSize}` };
+  }
+
   const inputIndexMap = new Map<number, number>();
   plan.inputs.forEach((inp, i) => inputIndexMap.set(inp.id, i));
   const inputIds = new Set(plan.inputs.map((inp) => inp.id));
@@ -549,6 +658,78 @@ export function compileKernelToWGSL(
       wgsl,
       workgroups,
       label: `redCoal_${redNode.op}_${outN}x${redN}`,
+    };
+  }
+
+  // Subcase 2A-Vec4: Direct contiguous last-axis vec4<f32> reduction (e.g. sum(axis=-1) [1024, 1024])
+  const isDirectLastAxisVec4 =
+    redAxes.length === 1 &&
+    redAxes[0] === lastAxis &&
+    redN >= 64 &&
+    redN % 4 === 0 &&
+    outN <= 4096 &&
+    plan.inputs.length === 1 &&
+    inputIds.has(redInput.id);
+  if (isDirectLastAxisVec4) {
+    const redN4 = redN / 4;
+    const WG = redN4 >= 256 ? 256 : redN4 >= 128 ? 128 : redN4 >= 64 ? 64 : 32;
+    const { workgroups, wrapped } = computeGrid(outN);
+    const outIdxDecl = wrapped
+      ? `let out_idx: u32 = workgroup_id.y * ${MAX_WG_PER_DIM}u + workgroup_id.x;`
+      : `let out_idx: u32 = workgroup_id.x;`;
+
+    const postStmts: string[] = [];
+    const postMemo = new Map<string, string>();
+    const postRes = emitExpr(
+      plan.root,
+      { flat: Idx.var("out_idx", outN), dims: null, valid: Bool.true() },
+      postStmts,
+      postMemo,
+      true,
+      { nodeId: redNode.id, varName: "smem[0]" },
+    );
+
+    const accInit = isMax ? "vec4<f32>(-3.402823466e+38)" : "vec4<f32>(0.0)";
+    const accUpdate = isMax ? "acc4 = max(acc4, in_0[base4 + r_i]);" : "acc4 += in_0[base4 + r_i];";
+    const accCollapse = isMax
+      ? "max(max(acc4.x, acc4.y), max(acc4.z, acc4.w))"
+      : "((acc4.x + acc4.y) + (acc4.z + acc4.w))";
+
+    const wgsl = [
+      `@group(0) @binding(0) var<storage, read_write> out: array<f32>;`,
+      `@group(0) @binding(1) var<storage, read> in_0: array<vec4<f32>>;`,
+      `var<workgroup> smem: array<f32, ${WG}>;`,
+      ``,
+      `@compute @workgroup_size(${WG})`,
+      `fn main(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>) {`,
+      `  ${outIdxDecl}`,
+      `  if (out_idx >= ${outN}u) { return; }`,
+      `  let lid: u32 = local_id.x;`,
+      `  let base4: u32 = out_idx * ${redN4}u;`,
+      `  var acc4: vec4<f32> = ${accInit};`,
+      `  for (var r_i: u32 = lid; r_i < ${redN4}u; r_i += ${WG}u) {`,
+      `    ${accUpdate}`,
+      `  }`,
+      `  smem[lid] = ${accCollapse};`,
+      `  workgroupBarrier();`,
+      `  for (var stride: u32 = ${WG / 2}u; stride > 0u; stride >>= 1u) {`,
+      `    if (lid < stride) {`,
+      `      smem[lid] = ${combine("smem[lid]", "smem[lid + stride]")};`,
+      `    }`,
+      `    workgroupBarrier();`,
+      `  }`,
+      `  if (lid == 0u) {`,
+      ...postStmts.map((s) => `    ${s}`),
+      `    out[out_idx] = ${postRes};`,
+      `  }`,
+      `}`,
+    ].join("\n");
+
+    return {
+      key: wgsl,
+      wgsl,
+      workgroups,
+      label: `red2stage_v4_${redNode.op}_${outN}x${redN}`,
     };
   }
 

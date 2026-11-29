@@ -8,6 +8,7 @@ export interface RuntimeContext {
   readonly _keepAlive?: { gpu?: GPU; adapter?: GPUAdapter };
   hasTimestampQuery: boolean;
   hasF16: boolean;
+  hasSubgroups: boolean;
   maxStorageBuffersPerShader: number;
   maxWorkgroupSizeX: number;
   maxWorkgroupsPerDimension: number;
@@ -72,10 +73,17 @@ export async function initWebGPU(options: InitOptions = {}): Promise<RuntimeCont
     if (options.enableF16 && adapter.features.has("shader-f16")) {
       requiredFeatures.push("shader-f16");
     }
+    // Only enable subgroup shuffle-down reductions when hardware guarantees >= 16-lane subgroups
+    // (Apple Metal = 32, NVIDIA = 32, AMD = 32/64; safely falls back to smem tree on 4/8-lane GPUs).
+    const minSg = (adapter.info as { subgroupMinSize?: number } | undefined)?.subgroupMinSize ?? 32;
+    if (adapter.features.has("subgroups" as GPUFeatureName) && minSg >= 16) {
+      requiredFeatures.push("subgroups" as GPUFeatureName);
+    }
 
     const requiredLimits: Record<string, number> = {
       maxBufferSize: adapter.limits.maxBufferSize,
       maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+      maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
     };
 
     try {
@@ -94,6 +102,7 @@ export async function initWebGPU(options: InitOptions = {}): Promise<RuntimeCont
 
   const hasTimestampQuery = device.features.has("timestamp-query");
   const hasF16 = device.features.has("shader-f16");
+  const hasSubgroups = device.features.has("subgroups" as GPUFeatureName);
   const maxStorageBuffersPerShader =
     options.maxStorageBuffersPerShader ??
     Math.min(8, device.limits.maxStorageBuffersPerShaderStage);
@@ -107,6 +116,7 @@ export async function initWebGPU(options: InitOptions = {}): Promise<RuntimeCont
     _keepAlive: { gpu: gpuRef, adapter: adapterRef },
     hasTimestampQuery,
     hasF16,
+    hasSubgroups,
     maxStorageBuffersPerShader,
     maxWorkgroupSizeX: device.limits.maxComputeWorkgroupSizeX,
     maxWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension,
