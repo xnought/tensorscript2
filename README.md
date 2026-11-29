@@ -31,7 +31,13 @@
 
 ### What It Is
 
-TensorScript v2 compiles lazy tensor graphs (`UOp` IR) into fused, `vec4<f32>`-vectorized WGSL compute shaders with reverse-mode autograd, JIT single-pass command encoding, hardware `timestamp-query` profiling, and a zero-dependency streaming GGUF `Q4_0` MoE engine — running identically in **Chrome/Safari WebGPU** and **Node.js (Dawn)**.
+TensorScript v2 is an experiment in how far [TensorScript v1](https://github.com/xnought/tensorscript) can be pushed in the AI agents era — drawing directly on [tinygrad](https://github.com/tinygrad/tinygrad) (`UOp` IR, lazy fusion, `DEBUG` telemetry) and [JAX](https://github.com/jax-ml/jax) (functional `grad`, `jit`). It compiles lazy tensor graphs into fused, `vec4<f32>`-vectorized WGSL compute shaders with reverse-mode autograd, hardware `timestamp-query` profiling, and a zero-dependency streaming GGUF `Q4_0` MoE runtime — running identically in **Chrome/Safari WebGPU** and **Node.js (Dawn)**.
+
+### References & Credits
+
+- **Compiler & Autograd**: [TensorScript v1](https://github.com/xnought/tensorscript) · [tinygrad](https://github.com/tinygrad/tinygrad) · [JAX](https://github.com/jax-ml/jax)
+- **3D Gaussian Splatting**: [3D Gaussian Splatting (Kerbl et al., 2023)](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) · [Tanks and Temples (`train` dataset)](https://www.tanksandtemples.org/)
+- **MoE Models & Quantization**: [IBM Granite-3.1-1B-A400M-Instruct](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-instruct) ([bartowski GGUF](https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF)) · [AllenAI OLMoE-1B-7B-0125-Instruct](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct-GGUF) · [GGUF / llama.cpp](https://github.com/ggml-org/llama.cpp)
 
 ---
 
