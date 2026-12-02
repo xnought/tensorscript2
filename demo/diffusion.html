@@ -317,7 +317,7 @@
       .filmstrip {
         padding: 8px 10px;
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
         gap: 6px;
       }
       .step-thumb {
@@ -511,8 +511,10 @@
         <div class="controls">
           <select id="steps-select" aria-label="Steps">
             <option value="1">1 STEP (LIVE)</option>
-            <option value="2" selected>2 STEPS (BALANCED)</option>
-            <option value="4">4 STEPS (CRISP)</option>
+            <option value="2">2 STEPS (FAST)</option>
+            <option value="4" selected>4 STEPS (TRAJECTORY)</option>
+            <option value="6">6 STEPS (SMOOTH)</option>
+            <option value="8">8 STEPS (FULL)</option>
           </select>
           <select id="decoder-select" aria-label="Decoder">
             <option value="taesd" selected>TAESD (FAST 70ms)</option>
@@ -568,8 +570,14 @@
           </div>
 
           <div class="card-head" style="border-top: 1px solid var(--border)">
-            <span>DENOISING TRAJECTORY (CLICK STEP TO INSPECT)</span>
-            <span class="card-head-meta" id="traj-meta">EULER DISCRETE</span>
+            <span>DENOISING TRAJECTORY (NOISE → IMAGE)</span>
+            <div style="display: flex; align-items: center; gap: 6px">
+              <div class="view-toggle">
+                <button type="button" class="vtab active" id="ttab-zt">zₜ NOISE→IMG</button>
+                <button type="button" class="vtab" id="ttab-x0">x₀ EST</button>
+              </div>
+              <button type="button" id="btn-play-traj" class="primary" style="padding: 2px 8px; font-size: 10px">▶ PLAY</button>
+            </div>
           </div>
           <div class="filmstrip" id="filmstrip"></div>
         </section>

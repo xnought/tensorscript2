@@ -66,8 +66,9 @@ export interface DiffusionKernelEntry {
 }
 
 export interface DiffusionStepInternals {
-  readonly stepIndex: number;
+  readonly stepIndex: number; // 0 = initial pure noise z_T, 1..steps = denoising steps
   readonly totalSteps: number;
+  readonly isInitNoise?: boolean;
   readonly timestep: number;
   readonly sigma: number;
   readonly unetMs: number;
@@ -75,11 +76,15 @@ export interface DiffusionStepInternals {
   readonly decodeMs: number;
   /** Raw 4-channel denoised estimate `pred_x0` (`64*64*4` NHWC) */
   readonly latentX0: Float32Array;
+  /** Raw 4-channel ODE trajectory state `z_t` (`64*64*4` NHWC, unit-normalized for visualization) */
+  readonly latentZt: Float32Array;
   /** Raw 4-channel UNet predicted noise `eps_theta` (`64*64*4` NHWC) */
   readonly predNoise: Float32Array;
-  /** Live decoded 512×512 RGBA image (via TAESD on intermediate steps, or Full VAE on final step) */
+  /** Live decoded 512×512 RGBA of `pred_x0` (clean estimate) */
   readonly rgba: Uint8ClampedArray;
-  /** Per-token 16×16 cross-attention heatmap (`[activeTokens * 256]`) from UNet `up_blocks.1` */
+  /** Live decoded 512×512 RGBA of `z_t` (actual noise-to-image trajectory!) */
+  readonly rgbaZt: Uint8ClampedArray;
+  /** Per-token 16×16 cross-attention heatmap (`[77 * 256]`) from UNet `up_blocks.1` */
   readonly crossAttnMap16: Float32Array;
 }
 
@@ -1290,6 +1295,32 @@ export class DiffusionEngine {
     const unetBreakdownMs: Record<string, number> = {};
     const stepHistory: DiffusionStepInternals[] = [];
 
+    // Step 0: Decode initial pure Gaussian noise z_T (unit-variance scaled) so the trajectory starts from pure static!
+    if (steps > 1) {
+      const initSigma = sched.sigmas[0]!;
+      const initInv = 1.0 / Math.sqrt(initSigma * initSigma + 1.0);
+      for (let i = 0; i < latent.length; i++) scaledIn[i] = latent[i]! * initInv;
+      const noiseDec = await this.decodeTaesd(scaledIn, false);
+      const initStep: DiffusionStepInternals = {
+        stepIndex: 0,
+        totalSteps: steps,
+        isInitNoise: true,
+        timestep: 1000,
+        sigma: initSigma,
+        unetMs: 0,
+        unetGpuMs: 0,
+        decodeMs: noiseDec.ms,
+        latentX0: scaledIn.slice(),
+        latentZt: scaledIn.slice(),
+        predNoise: new Float32Array(64 * 64 * 4),
+        rgba: noiseDec.rgba,
+        rgbaZt: noiseDec.rgba,
+        crossAttnMap16: new Float32Array(77 * 256),
+      };
+      stepHistory.push(initStep);
+      opts.onStep?.(initStep);
+    }
+
     for (let s = 0; s < steps; s++) {
       const sigma = sched.sigmas[s]!;
       const sigmaNext = sched.sigmas[s + 1]!;
@@ -1310,34 +1341,42 @@ export class DiffusionEngine {
 
       // Euler step: pred_x0 = z - sigma * eps; z_next = z + eps * (sigmaNext - sigma)
       const dt = sigmaNext - sigma;
+      const nextZtScaled = new Float32Array(64 * 64 * 4);
+      const nextInv = 1.0 / Math.sqrt(sigmaNext * sigmaNext + 1.0);
       for (let i = 0; i < latent.length; i++) {
         const eps = uRes.eps[i]!;
         predX0[i] = latent[i]! - sigma * eps;
         latent[i] = latent[i]! + eps * dt;
+        nextZtScaled[i] = latent[i]! * nextInv;
       }
       lastNoise = uRes.eps;
       lastMap = uRes.crossAttnMap16;
 
-      // Live decode: use TAESD on intermediate steps (or when decoder==="taesd"), Full VAE on final step if selected
-      const useFull = decoder === "vae" && s === steps - 1 && this.vaeDecoder !== null;
-      const dec = useFull
+      // Live decode: on final step z_next === pred_x0 (1 decode!); on intermediate steps decode z_next (trajectory) + pred_x0!
+      const isFinal = s === steps - 1;
+      const useFull = decoder === "vae" && isFinal && this.vaeDecoder !== null;
+      const decX0 = useFull
         ? await this.decodeFullVae(predX0, profileGpu)
         : await this.decodeTaesd(predX0, profileGpu);
-      lastDecodeMs = dec.ms;
-      lastDecodeGpuMs = dec.gpuMs;
-      lastRgba = dec.rgba;
+      const decZt = isFinal ? decX0 : await this.decodeTaesd(nextZtScaled, false);
+
+      lastDecodeMs = decX0.ms;
+      lastDecodeGpuMs = decX0.gpuMs;
+      lastRgba = decX0.rgba;
 
       const stepInfo: DiffusionStepInternals = {
-        stepIndex: s,
+        stepIndex: s + 1,
         totalSteps: steps,
         timestep: sched.timesteps[s]!,
-        sigma,
+        sigma: sigmaNext,
         unetMs: uRes.ms,
         unetGpuMs: uRes.gpuMs,
-        decodeMs: dec.ms,
+        decodeMs: decX0.ms,
         latentX0: predX0.slice(),
+        latentZt: nextZtScaled,
         predNoise: uRes.eps.slice(),
-        rgba: dec.rgba,
+        rgba: decX0.rgba,
+        rgbaZt: decZt.rgba,
         crossAttnMap16: uRes.crossAttnMap16,
       };
       stepHistory.push(stepInfo);

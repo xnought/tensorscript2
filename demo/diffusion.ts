@@ -152,10 +152,42 @@ let engine: DiffusionEngine | null = null;
 let lastResult: DiffusionResult | null = null;
 let selectedStepIdx = 0;
 let pinnedTokenIdx: number | null = null;
+let trajMode: "zt" | "x0" = "zt";
+let animTimer: number | null = null;
 let liveTypingEnabled = true;
 let isGenerating = false;
 let pendingLivePrompt: string | null = null;
 let debounceTimer: number | null = null;
+
+function stopTrajectoryAnim() {
+  if (animTimer !== null) {
+    window.clearInterval(animTimer);
+    animTimer = null;
+  }
+  const btn = $("btn-play-traj");
+  if (btn) btn.textContent = "▶ PLAY";
+}
+
+function toggleTrajectoryAnim() {
+  if (!lastResult || lastResult.stepHistory.length <= 1) return;
+  if (animTimer !== null) {
+    stopTrajectoryAnim();
+    return;
+  }
+  $("btn-play-traj").textContent = "■ STOP";
+  selectedStepIdx = 0;
+  inspectStep(lastResult.stepHistory[0]!);
+  renderTokensAndFilmstrip(lastResult);
+  animTimer = window.setInterval(() => {
+    if (!lastResult || lastResult.stepHistory.length === 0) {
+      stopTrajectoryAnim();
+      return;
+    }
+    selectedStepIdx = (selectedStepIdx + 1) % lastResult.stepHistory.length;
+    inspectStep(lastResult.stepHistory[selectedStepIdx]!);
+    renderTokensAndFilmstrip(lastResult);
+  }, 420);
+}
 
 let kernelEntries: DiffusionKernelEntry[] = [];
 let selectedKernelId = "";
@@ -198,10 +230,14 @@ function renderKernelInspector() {
 }
 
 function inspectStep(step: DiffusionStepInternals) {
-  drawRgba($<HTMLCanvasElement>("main-canvas"), step.rgba);
-  renderLatent4Ch($<HTMLCanvasElement>("latent-canvas"), step.latentX0, 0.22);
+  const showRgba = trajMode === "zt" ? step.rgbaZt : step.rgba;
+  const showLatent = trajMode === "zt" ? step.latentZt : step.latentX0;
+  drawRgba($<HTMLCanvasElement>("main-canvas"), showRgba);
+  renderLatent4Ch($<HTMLCanvasElement>("latent-canvas"), showLatent, 0.22);
   renderLatent4Ch($<HTMLCanvasElement>("noise-canvas"), step.predNoise, 0.28);
-  $("hud-step").textContent = `STEP ${step.stepIndex + 1}/${step.totalSteps} · t=${step.timestep} · σ=${step.sigma.toFixed(2)}`;
+  $("hud-step").textContent = step.isInitNoise
+    ? `STEP 0/${step.totalSteps} · PURE NOISE z_T · σ=${step.sigma.toFixed(2)}`
+    : `STEP ${step.stepIndex}/${step.totalSteps} · t=${step.timestep} · σ=${step.sigma.toFixed(2)}`;
 
   const tokIdx = pinnedTokenIdx ?? findBestContentToken();
   renderAttentionHeatmap(
@@ -279,13 +315,16 @@ function renderTokensAndFilmstrip(res: DiffusionResult) {
     const c = document.createElement("canvas");
     c.width = 512;
     c.height = 512;
-    drawRgba(c, st.rgba);
+    drawRgba(c, trajMode === "zt" ? st.rgbaZt : st.rgba);
     const meta = document.createElement("div");
     meta.className = "step-thumb-meta";
-    meta.innerHTML = `<span>STEP ${idx + 1} · t=${st.timestep}</span><span>${Math.round(st.unetMs)}ms</span>`;
+    meta.innerHTML = st.isInitNoise
+      ? `<span>z_T NOISE</span><span>σ=${st.sigma.toFixed(1)}</span>`
+      : `<span>S${st.stepIndex} · t=${st.timestep}</span><span>${Math.round(st.unetMs)}ms</span>`;
     card.appendChild(c);
     card.appendChild(meta);
     card.addEventListener("click", () => {
+      stopTrajectoryAnim();
       selectedStepIdx = idx;
       inspectStep(st);
       renderTokensAndFilmstrip(res);
@@ -332,6 +371,7 @@ async function runGeneration(promptOverride?: string, isLiveTyping = false) {
     return;
   }
   isGenerating = true;
+  stopTrajectoryAnim();
   $<HTMLButtonElement>("btn-gen").disabled = true;
 
   try {
@@ -490,5 +530,27 @@ $("vtab-wgsl").addEventListener("click", () => {
   $("vtab-ir").classList.remove("active");
   renderKernelInspector();
 });
+
+$("ttab-zt").addEventListener("click", () => {
+  trajMode = "zt";
+  $("ttab-zt").classList.add("active");
+  $("ttab-x0").classList.remove("active");
+  if (lastResult) {
+    inspectStep(lastResult.stepHistory[selectedStepIdx]!);
+    renderTokensAndFilmstrip(lastResult);
+  }
+});
+
+$("ttab-x0").addEventListener("click", () => {
+  trajMode = "x0";
+  $("ttab-x0").classList.add("active");
+  $("ttab-zt").classList.remove("active");
+  if (lastResult) {
+    inspectStep(lastResult.stepHistory[selectedStepIdx]!);
+    renderTokensAndFilmstrip(lastResult);
+  }
+});
+
+$("btn-play-traj").addEventListener("click", () => toggleTrajectoryAnim());
 
 void boot();
