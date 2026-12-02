@@ -296,20 +296,32 @@
 
       .composer {
         display: flex;
-        gap: 6px;
-        padding: 8px 10px;
+        gap: 8px;
+        padding: 10px 12px;
         border-top: 1px solid var(--border);
         background: var(--bg-panel);
         flex-shrink: 0;
+        align-items: stretch;
       }
+      .composer-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 78px;
+      }
+      .composer-actions button { flex: 1; }
       #prompt-input {
         flex: 1;
         background: var(--bg-inset);
         border: 1px solid var(--border-strong);
         color: var(--text);
         font-family: inherit;
-        font-size: 13px;
-        padding: 7px 10px;
+        font-size: 13.5px;
+        line-height: 1.45;
+        padding: 9px 11px;
+        min-height: 76px;
+        max-height: 180px;
+        resize: vertical;
         outline: none;
       }
       #prompt-input:focus { border-color: var(--green); }
@@ -563,14 +575,16 @@
           </div>
           <div id="chat-log"></div>
           <form class="composer" id="chat-form">
-            <input
+            <textarea
               id="prompt-input"
-              type="text"
-              placeholder="Ask Granite-3.1 MoE running locally on your GPU..."
+              rows="3"
+              placeholder="Ask Granite-3.1 / OLMoE running locally on your GPU... (Enter to send, Shift+Enter for newline)"
               autocomplete="off"
-            />
-            <button type="submit" class="primary" id="btn-send">SEND</button>
-            <button type="button" class="danger" id="btn-stop" disabled>STOP</button>
+            ></textarea>
+            <div class="composer-actions">
+              <button type="submit" class="primary" id="btn-send">SEND</button>
+              <button type="button" class="danger" id="btn-stop" disabled>STOP</button>
+            </div>
           </form>
         </section>
 

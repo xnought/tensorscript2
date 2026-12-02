@@ -46,7 +46,7 @@ const modelSelect = $<HTMLSelectElement>("model-select");
 const btnClear = $<HTMLButtonElement>("btn-clear");
 const chatLog = $<HTMLDivElement>("chat-log");
 const chatForm = $<HTMLFormElement>("chat-form");
-const promptInput = $<HTMLInputElement>("prompt-input");
+const promptInput = $<HTMLTextAreaElement>("prompt-input");
 const btnSend = $<HTMLButtonElement>("btn-send");
 const btnStop = $<HTMLButtonElement>("btn-stop");
 
@@ -467,6 +467,15 @@ chatForm.addEventListener("submit", (e) => {
   const q = promptInput.value;
   promptInput.value = "";
   void sendPrompt(q);
+});
+
+promptInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    const q = promptInput.value;
+    promptInput.value = "";
+    void sendPrompt(q);
+  }
 });
 
 btnStop.addEventListener("click", () => {

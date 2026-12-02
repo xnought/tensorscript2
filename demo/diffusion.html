@@ -264,8 +264,22 @@
         gap: 6px;
         border-bottom: 1px solid var(--border);
       }
-      .prompt-row { display: flex; gap: 6px; }
-      #prompt-input { flex: 1; padding: 7px 9px; font-size: 12px; }
+      .prompt-row { display: flex; gap: 6px; align-items: stretch; }
+      #prompt-input {
+        flex: 1;
+        padding: 8px 10px;
+        font-family: inherit;
+        font-size: 12.5px;
+        line-height: 1.45;
+        color: var(--text);
+        background: var(--bg-inset);
+        border: 1px solid var(--border-strong);
+        min-height: 54px;
+        max-height: 130px;
+        resize: vertical;
+        outline: none;
+      }
+      #prompt-input:focus { border-color: var(--green); }
 
       .presets { display: flex; gap: 5px; flex-wrap: wrap; }
       .preset-btn {
@@ -543,13 +557,12 @@
 
           <form class="prompt-box" id="prompt-form">
             <div class="prompt-row">
-              <input
+              <textarea
                 id="prompt-input"
-                type="text"
-                value="a cinematic photo of a red fox sitting in a snowy pine forest, golden hour sunlight, 8k"
-                placeholder="Describe any photorealistic scene..."
+                rows="2"
+                placeholder="Describe any photorealistic scene... (Enter to generate, Shift+Enter for newline)"
                 autocomplete="off"
-              />
+              >a cinematic photo of a red fox sitting in a snowy pine forest, golden hour sunlight, 8k</textarea>
               <button type="submit" class="primary" id="btn-gen">GENERATE</button>
             </div>
             <div class="presets">

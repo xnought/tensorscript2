@@ -380,7 +380,7 @@ async function runGeneration(promptOverride?: string, isLiveTyping = false) {
     window.clearTimeout(debounceTimer);
     debounceTimer = null;
   }
-  const prompt = (promptOverride ?? $<HTMLInputElement>("prompt-input").value).trim();
+  const prompt = (promptOverride ?? $<HTMLTextAreaElement>("prompt-input").value).trim();
   if (!prompt) return;
 
   if (isGenerating) {
@@ -496,6 +496,13 @@ $("prompt-form").addEventListener("submit", (e) => {
   void runGeneration(undefined, false);
 });
 
+$("prompt-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    void runGeneration(undefined, false);
+  }
+});
+
 $("prompt-input").addEventListener("input", () => {
   if (!liveTypingEnabled) return;
   if (debounceTimer !== null) window.clearTimeout(debounceTimer);
@@ -532,7 +539,7 @@ $("btn-clear-hm").addEventListener("click", () => {
 document.querySelectorAll<HTMLButtonElement>(".preset-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const p = btn.dataset.prompt ?? "";
-    $<HTMLInputElement>("prompt-input").value = p;
+    $<HTMLTextAreaElement>("prompt-input").value = p;
     pinnedTokenIdx = null;
     $("hud-overlay").textContent = "OVERLAY: NONE (CLICK TOKEN)";
     void runGeneration(p, false);
