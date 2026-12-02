@@ -29,6 +29,13 @@
       <a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe"><img src="assets/moe-chat-demo.gif" alt="MoE Chat live WebGPU inference with expert routing" width="100%" /></a>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion &amp; Internals (SD-Turbo 512×512)</a></b><br/>
+      <sub>574 ms/img (1-step) · 57 ms TAESD · live zₜ noise→image trajectory · 20-head UNet cross-attention token heatmaps</sub><br/><br/>
+      <a href="https://xnought.github.io/tensorscript2/diffusion.html"><img src="assets/diffusion-demo.gif" alt="SD-Turbo live WebGPU text-to-image diffusion with denoising trajectory and cross-attention heatmaps" width="88%" /></a>
+    </td>
+  </tr>
 </table>
 
 ---
