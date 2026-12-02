@@ -177,14 +177,38 @@
       select, button {
         font-family: inherit;
         font-size: 11px;
-        background: var(--bg-inset);
+        line-height: 1.25;
+        background-color: var(--bg-inset);
         color: var(--text);
         border: 1px solid var(--border-strong);
         padding: 5px 10px;
         cursor: pointer;
         letter-spacing: 0.05em;
+        outline: none;
       }
-      select:hover, button:hover { background: var(--bg-hover); border-color: var(--green); }
+      select {
+        -webkit-appearance: none;
+        appearance: none;
+        color-scheme: dark;
+        padding: 5px 26px 5px 10px;
+        color: var(--green);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='5' viewBox='0 0 7 5' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h7v1H6v1H5v1H4v1H3V3H2V2H1V1H0z' fill='%237ee787'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 9px center;
+        background-size: 7px 5px;
+      }
+      select option {
+        background: #060a07;
+        color: #d6f5dc;
+      }
+      select:hover, button:hover {
+        background-color: var(--bg-hover);
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+      select:focus-visible, button:focus-visible {
+        border-color: var(--green);
+      }
       button.primary {
         background: rgba(126, 231, 135, 0.14);
         border-color: var(--green);
@@ -553,8 +577,8 @@
 
         <div class="controls">
           <select id="model-select" aria-label="Model">
-            <option value="granite">GRANITE-3.1-1B-A400M (MOE 32x8 · 0.8 GB)</option>
-            <option value="olmoe">OLMOE-1B-7B-0125 (MOE 64x8 · 3.9 GB)</option>
+            <option value="granite">GRANITE-3.1-1B · MOE 32×8 · 0.8 GB</option>
+            <option value="olmoe">OLMOE-1B-7B · MOE 64×8 · 3.9 GB</option>
           </select>
           <button id="btn-clear">CLEAR</button>
         </div>

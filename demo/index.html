@@ -418,6 +418,7 @@
       .ctrl-field select {
         -webkit-appearance: none;
         appearance: none;
+        color-scheme: dark;
         padding: 5px 24px 5px 9px;
         color: var(--green);
         background-color: var(--bg-panel);
@@ -425,6 +426,13 @@
         background-repeat: no-repeat;
         background-position: right 8px center;
         background-size: 7px 5px;
+      }
+
+      .ctrl-field select:hover,
+      .ctrl-field select:focus-visible {
+        background-color: var(--bg-hover);
+        border-color: var(--green);
+        color: var(--green-bright);
       }
 
       .ctrl-field select option {

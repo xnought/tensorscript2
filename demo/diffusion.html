@@ -170,12 +170,34 @@
       select, button, input[type="text"], input[type="number"] {
         font-family: inherit;
         font-size: 11px;
+        line-height: 1.25;
         color: var(--text);
-        background: var(--bg-inset);
+        background-color: var(--bg-inset);
         border: 1px solid var(--border-strong);
         padding: 5px 8px;
         outline: none;
+        -webkit-appearance: none;
         appearance: none;
+      }
+      select {
+        color-scheme: dark;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+        padding: 5px 24px 5px 9px;
+        color: var(--green);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='5' viewBox='0 0 7 5' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h7v1H6v1H5v1H4v1H3V3H2V2H1V1H0z' fill='%237ee787'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 8px center;
+        background-size: 7px 5px;
+      }
+      select option {
+        background: #050a07;
+        color: #c7ecd0;
+      }
+      select:hover, select:focus-visible {
+        background-color: #0d1a10;
+        border-color: var(--green);
+        color: var(--green-bright);
       }
       button { cursor: pointer; letter-spacing: 0.05em; }
       button:hover:not(:disabled) { border-color: var(--green); color: var(--green); }
