@@ -38,7 +38,7 @@ async function main(): Promise<void> {
   const emb = Float32Array.from(new Uint16Array(raw.buffer, raw.byteOffset, raw.byteLength / 2), f16ToF32);
 
   const ctx = await initWebGPU({ enableTimestamps: true });
-  const src = createFileSource(resolve(MODEL_DIR, "simplefold_100M.fp16.safetensors"));
+  const src = createFileSource(resolve(MODEL_DIR, "simplefold_100M.ckpt"));
   const engine = await FoldEngine.load(src, ctx);
   const feats = buildFoldFeatures(preset.sequence, table);
   await engine.setSequence(feats, emb);

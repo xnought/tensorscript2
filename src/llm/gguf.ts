@@ -77,17 +77,20 @@ export function f32ToF16(val: number): number {
   _f32Tmp[0] = val;
   const x = _u32Tmp[0]!;
   const sign = (x >>> 16) & 0x8000;
-  let exp = ((x >>> 23) & 0xff) - 127 + 15;
-  let mant = x & 0x007fffff;
-  if (exp <= 0) {
-    if (exp < -10) return sign;
-    mant = (mant | 0x00800000) >>> (1 - exp);
-    return sign | ((mant + 0x1000) >>> 13);
-  }
-  if (exp >= 31) {
-    return sign | 0x7c00;
-  }
-  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+  const exp = ((x >>> 23) & 0xff) - 127 + 15;
+  const mant = x & 0x007fffff;
+  if (exp >= 31) return sign | 0x7c00;
+  if (exp < -10) return sign;
+  // Round to nearest, ties to even (IEEE 754, what torch `.half()` does). Subnormals shift the
+  // implicit leading 1 into the mantissa first. Adding the rounded mantissa to the exponent bits
+  // lets a mantissa overflow carry into the exponent (and into infinity at the top).
+  const full = exp <= 0 ? mant | 0x00800000 : mant;
+  const shift = exp <= 0 ? 14 - exp : 13;
+  let m = full >>> shift;
+  const rem = full & ((1 << shift) - 1);
+  const half = 1 << (shift - 1);
+  if (rem > half || (rem === half && (m & 1) === 1)) m++;
+  return sign | (((exp <= 0 ? 0 : exp) << 10) + m);
 }
 
 /** Precomputed 65536-entry f16 -> f32 lookup table for Q6_K row dequantization. */

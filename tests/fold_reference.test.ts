@@ -1,8 +1,8 @@
 /**
  * SimpleFold WebGPU engine vs the official PyTorch implementation.
  *
- * Needs the converted weights and a reference dump (see `scripts/simplefold_reference.py`):
- *   .cache/models/simplefold/simplefold_100M.fp16.safetensors
+ * Needs the original checkpoint and a reference dump (see `scripts/simplefold_reference.py`):
+ *   .cache/models/simplefold/simplefold_100M.ckpt
  *   .cache/models/simplefold/ref/trpcage.safetensors
  * The suite is skipped when they are absent (e.g. in CI).
  */
@@ -25,9 +25,9 @@ import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 import { createFileSource } from "../src/runtime/nodeFileSource.js";
 
 const MODEL_DIR = resolve(__dirname, "../.cache/models/simplefold");
-const WEIGHTS = resolve(MODEL_DIR, "simplefold_100M.fp16.safetensors");
+const WEIGHTS = resolve(MODEL_DIR, "simplefold_100M.ckpt");
 const REF = resolve(MODEL_DIR, "ref/trpcage.safetensors");
-const ESM_WEIGHTS = resolve(MODEL_DIR, "esm2_t36_3B.fp16.safetensors");
+const ESM_WEIGHTS = resolve(MODEL_DIR, "esm2_t36_3B_UR50D.pt");
 const HAVE = existsSync(WEIGHTS) && existsSync(REF);
 const HAVE_ESM = HAVE && existsSync(ESM_WEIGHTS);
 

@@ -18,7 +18,6 @@ import {
   decodeSafetensorF32,
   f16ViewOf,
   packLinearTiledF16U32,
-  parseSafetensorsFromSource,
   readSafetensorBytes,
 } from "../diffusion/safetensors.js";
 import type { CompiledKernelIR } from "../ir/kernelIr.js";
@@ -26,6 +25,7 @@ import type { GgufSource } from "../llm/gguf.js";
 import type { ManagedBuffer } from "../runtime/bufferPool.js";
 import type { RuntimeContext } from "../runtime/device.js";
 import { type DispatchSpec, grid1DWrap } from "../runtime/executor.js";
+import { parseWeightsFromSource } from "../runtime/torchCheckpoint.js";
 import { compileAxpyIR, compileEsmRopeIR, compileSelfAttnIR } from "./kernels.js";
 
 /** Token count is read on the GPU from `dims[1]`, so one set of pipelines serves every sequence length. */
@@ -124,7 +124,7 @@ export class EsmEngine {
       return b;
     };
     try {
-      const st = await parseSafetensorsFromSource(source);
+      const st = await parseWeightsFromSource(source, { stripPrefixes: ["encoder.sentence_encoder.", "encoder."] });
       const readF32 = async (key: string): Promise<Float32Array> => {
         const info = st.tensors.get(key);
         if (!info) throw new Error(`[EsmEngine] missing tensor: ${key}`);

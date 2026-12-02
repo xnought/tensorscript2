@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compileF16LinearIR, compileLinearSplitReduceIR, planLinear } from "../src/diffusion/kernels.js";
-import { packLinearF16U32, packLinearTiledF16U32 } from "../src/diffusion/safetensors.js";
+import { decodeSafetensorF32, packLinearF16U32, packLinearTiledF16U32, readSafetensorBytes } from "../src/diffusion/safetensors.js";
 import {
   ATOM_FEAT_DIM,
   atomRopePositions,
@@ -43,10 +43,11 @@ import {
   predictX1,
   timestepEmbedding,
 } from "../src/fold/sampler.js";
-import { f16ToF32, f32ToF16 } from "../src/llm/gguf.js";
+import { createMemoryGgufSource, f16ToF32, f32ToF16 } from "../src/llm/gguf.js";
 import type { ManagedBuffer } from "../src/runtime/bufferPool.js";
 import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 import { grid1DWrap } from "../src/runtime/executor.js";
+import { parseWeightsFromSource } from "../src/runtime/torchCheckpoint.js";
 
 const table = JSON.parse(readFileSync(resolve(__dirname, "../demo/public/fold/residues.json"), "utf8")) as ResidueTable;
 
@@ -64,6 +65,47 @@ function maxAbsDiff(a: ArrayLike<number>, b: ArrayLike<number>): number {
 }
 
 const silu = (x: number): number => x / (1 + Math.exp(-x));
+
+describe("original checkpoint loading", () => {
+  it("reads tensors straight out of a torch.save archive", async () => {
+    const bytes = new Uint8Array(readFileSync(resolve(__dirname, "fixtures/tiny_checkpoint.pt")));
+    let requests = 0;
+    const memory = createMemoryGgufSource(bytes);
+    const source = {
+      byteLength: memory.byteLength,
+      readRange: (offset: number, length: number) => {
+        requests++;
+        return memory.readRange(offset, length);
+      },
+    };
+    const file = await parseWeightsFromSource(source, { stripPrefixes: ["encoder."] });
+    expect(requests).toBeLessThanOrEqual(6); // magic, zip tail, zip64 record, directory, byteorder, pickle
+    expect([...file.tensors.keys()]).toEqual(["layers.0.weight", "layers.0.bias", "shared_tail", "step"]);
+    const read = async (name: string): Promise<number[]> => {
+      const info = file.tensors.get(name)!;
+      return [...decodeSafetensorF32(await readSafetensorBytes(file, info), info)];
+    };
+    const weight = file.tensors.get("layers.0.weight")!;
+    expect([weight.dtype, ...weight.shape]).toEqual(["F32", 2, 3]);
+    expect(await read("layers.0.weight")).toEqual([-0.5, -0.25, 0, 0.25, 0.5, 0.75]);
+    expect(file.tensors.get("layers.0.bias")!.dtype).toBe("F16");
+    expect(await read("layers.0.bias")).toEqual([1.5, -2.25, f16ToF32(f32ToF16(1e-3))]);
+    // A view into a larger storage: the storage offset must be honoured
+    expect(await read("shared_tail")).toEqual([8, 9, 10, 11]);
+    expect(file.tensors.get("step")!.dtype).toBe("I64");
+  });
+
+  it("rounds f32 to f16 to nearest-even with carry into the exponent", () => {
+    const bits = (hex: number): number => new Float32Array(new Uint32Array([hex]).buffer)[0]!;
+    expect(f32ToF16(bits(0x3ffff000))).toBe(0x4000); // mantissa overflow carries: 1.9998 -> 2.0
+    expect(f32ToF16(bits(0x3f7ff000))).toBe(0x3c00); // 0.99994 -> 1.0
+    expect(f32ToF16(bits(0x3f801000))).toBe(0x3c00); // tie rounds down to even
+    expect(f32ToF16(bits(0x3f803000))).toBe(0x3c02); // tie rounds up to even
+    expect(f32ToF16(bits(0x477ff000))).toBe(0x7c00); // above the largest f16 -> infinity
+    expect(f32ToF16(bits(0x33000001))).toBe(0x0001); // just over half the smallest subnormal
+    expect(f32ToF16(-1.5)).toBe(0xbe00);
+  });
+});
 
 describe("fold sampler", () => {
   it("builds the reference log-spaced schedule", () => {

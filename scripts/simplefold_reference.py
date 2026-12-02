@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""SimpleFold reference oracle + weight converter for the TensorScript v2 folding demo.
+"""SimpleFold reference oracle for the TensorScript v2 folding demo.
 
-Runs Apple's official PyTorch SimpleFold (https://github.com/apple/ml-simplefold) on CPU and
-writes everything the WebGPU port needs:
+Runs Apple's official PyTorch SimpleFold (https://github.com/apple/ml-simplefold) on CPU. The
+WebGPU port reads the original checkpoints directly (no weight conversion); this script only
+produces the small derived data and the ground truth the tests compare against:
 
-  convert   SimpleFold checkpoint + ESM2-3B -> fp16 safetensors, plus the per-residue
-            reference-conformer table (demo/public/fold/residues.json).
+  residues  Per-residue reference-conformer table (demo/public/fold/residues.json).
   dump      Ground-truth tensors for one sequence (features, ESM layers, every intermediate
             activation of one forward pass, and a fixed-noise sampler trajectory) used by
             tests/fold_reference.test.ts.
@@ -18,9 +18,12 @@ Setup (one time, ~7 GB of downloads):
   curl -LO https://ml-site.cdn-apple.com/models/simplefold/simplefold_100M.ckpt
   curl -LO https://huggingface.co/boltz-community/boltz-1/resolve/main/ccd.pkl
   # ESM2-3B is fetched into $SF/hub/checkpoints on first use.
+  # Optional: link both checkpoints into the local model cache so the demo, tests and benchmarks
+  # read them from disk instead of the network:
+  #   ln -s $PWD/simplefold_100M.ckpt $PWD/hub/checkpoints/esm2_t36_3B_UR50D.pt ../models/simplefold/
 
 Usage:
-  python scripts/simplefold_reference.py --ref-dir .cache/simplefold-ref --out-dir .cache/models/simplefold convert
+  python scripts/simplefold_reference.py --ref-dir .cache/simplefold-ref --out-dir .cache/models/simplefold residues
   python scripts/simplefold_reference.py --ref-dir ... --out-dir ... dump --name trpcage --seq NLYIQWLKDGGPSSGRPPPS
 """
 from __future__ import annotations
@@ -51,10 +54,12 @@ def setup_paths(ref_dir: Path) -> Path:
 
 
 def round_fp16_(model: torch.nn.Module) -> None:
-    """Round every parameter through fp16 so the oracle uses exactly the weights the browser gets."""
+    """Round weight matrices through fp16 so the oracle uses exactly the weights the browser does
+    (the WebGPU engine stores matrices as fp16 and keeps biases, norms and scales in fp32)."""
     with torch.no_grad():
         for p in model.parameters():
-            p.copy_(p.half().float())
+            if p.dim() >= 2:
+                p.copy_(p.half().float())
 
 
 def load_fold_model(ref_dir: Path, fp16_weights: bool):
@@ -132,25 +137,14 @@ def em_step(model, y, t, t_next, eps, batch, tau: float, w_cutoff: float = 0.99)
 
 
 # --------------------------------------------------------------------------------------------
-# convert
+# residues
 # --------------------------------------------------------------------------------------------
 
 AA20 = "ARNDCQEGHILKMFPSTWYV"
 
 
-def cmd_convert(args) -> None:
-    from safetensors.torch import save_file
-
-    out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-
-    # 1. Folding model -> fp16
-    _, ckpt = load_fold_model(args.ref_dir, fp16_weights=False)
-    fold = {k: v.half().contiguous() for k, v in ckpt.items() if k != "esm_s_proj.null_token"}
-    save_file(fold, str(out / f"{MODEL}.fp16.safetensors"), metadata={"source": f"apple/ml-simplefold {MODEL}", "license": "Apple Machine Learning Research Model License"})
-    print(f"wrote {MODEL}.fp16.safetensors ({sum(v.numel() for v in fold.values()) / 1e6:.1f}M params)")
-
-    # 2. Per-residue reference conformer table (everything the featurizer derives from the CCD)
+def cmd_residues(args) -> None:
+    # Per-residue reference conformer table (everything the featurizer derives from the CCD)
     batch = featurize(args.ref_dir, Path(args.ref_dir) / "work_residues", AA20, None, None)
     tok = batch["atom_to_token_idx"][0].numpy()
     pad = batch["atom_pad_mask"][0].numpy()
@@ -186,19 +180,6 @@ def cmd_convert(args) -> None:
     res_path.parent.mkdir(parents=True, exist_ok=True)
     res_path.write_text(json.dumps(table))
     print(f"wrote {res_path} ({sum(len(r['atoms']) for r in residues.values())} atoms)")
-
-    # 3. ESM2-3B -> fp16 (the official checkpoint already stores fp16-representable values)
-    if not args.skip_esm:
-        esm_model, alphabet = load_esm()
-        sd = esm_model.state_dict()
-        keep = {
-            k: v.half().contiguous()
-            for k, v in sd.items()
-            if k.startswith(("embed_tokens.", "layers.", "emb_layer_norm_after.")) and "rot_emb" not in k
-        }
-        lossless = all(torch.equal(sd[k].half().float(), sd[k]) for k in list(keep)[:40])
-        save_file(keep, str(out / "esm2_t36_3B.fp16.safetensors"), metadata={"source": "facebookresearch/esm esm2_t36_3B_UR50D", "license": "MIT", "vocab": json.dumps(alphabet.all_toks)})
-        print(f"wrote esm2_t36_3B.fp16.safetensors ({sum(v.numel() for v in keep.values()) / 1e9:.2f}B params, fp16 lossless={lossless})")
 
 
 # --------------------------------------------------------------------------------------------
@@ -337,9 +318,7 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, required=True, help="model cache dir served at /models/simplefold")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    c = sub.add_parser("convert")
-    c.add_argument("--skip-esm", action="store_true")
-    c.set_defaults(fn=cmd_convert)
+    sub.add_parser("residues").set_defaults(fn=cmd_residues)
 
     dmp = sub.add_parser("dump")
     dmp.add_argument("--name", required=True)

@@ -24,6 +24,8 @@ export interface SafetensorsFile {
   readonly tensors: ReadonlyMap<string, SafetensorInfo>;
   readonly dataStart: number;
   readonly source: GgufSource;
+  /** Set by containers whose tensor bytes are not at `dataStart + dataOffset` (PyTorch checkpoints). */
+  readonly read?: (info: SafetensorInfo) => Promise<Uint8Array>;
 }
 
 const textDecoder = new TextDecoder("utf-8");
@@ -57,6 +59,7 @@ export async function readSafetensorBytes(
   file: SafetensorsFile,
   info: SafetensorInfo,
 ): Promise<Uint8Array> {
+  if (file.read) return file.read(info);
   return file.source.readRange(file.dataStart + info.dataOffset, info.byteLength);
 }
 

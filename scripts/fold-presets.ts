@@ -84,8 +84,8 @@ async function main(): Promise<void> {
   writeFileSync(jsonPath, JSON.stringify({ source: "RCSB PDB (experimental C-alpha traces)", presets: out }));
   console.log(`wrote ${jsonPath}`);
 
-  const esmPath = resolve(MODEL_DIR, "esm2_t36_3B.fp16.safetensors");
-  const foldPath = resolve(MODEL_DIR, "simplefold_100M.fp16.safetensors");
+  const esmPath = resolve(MODEL_DIR, "esm2_t36_3B_UR50D.pt");
+  const foldPath = resolve(MODEL_DIR, "simplefold_100M.ckpt");
   if (!existsSync(esmPath) || !existsSync(foldPath)) {
     console.log("ESM2-3B / SimpleFold weights not found; skipping preset embeddings.");
     return;

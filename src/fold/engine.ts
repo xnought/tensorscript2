@@ -25,7 +25,6 @@ import {
   decodeSafetensorF32,
   f16ViewOf,
   packLinearTiledF16U32,
-  parseSafetensorsFromSource,
   readSafetensorBytes,
   type SafetensorInfo,
   type SafetensorsFile,
@@ -35,6 +34,7 @@ import type { GgufSource } from "../llm/gguf.js";
 import type { ManagedBuffer } from "../runtime/bufferPool.js";
 import type { RuntimeContext } from "../runtime/device.js";
 import { type DispatchSpec, grid1DWrap } from "../runtime/executor.js";
+import { parseWeightsFromSource } from "../runtime/torchCheckpoint.js";
 import {
   ATOM_FEAT_DIM,
   ATOM_KEY_WINDOW,
@@ -297,7 +297,7 @@ export class FoldEngine {
     };
 
     try {
-      const st: SafetensorsFile = await parseSafetensorsFromSource(source);
+      const st: SafetensorsFile = await parseWeightsFromSource(source);
       const need = (key: string): SafetensorInfo => {
         const info = st.tensors.get(key);
         if (!info) throw new Error(`[FoldEngine] missing tensor: ${key}`);

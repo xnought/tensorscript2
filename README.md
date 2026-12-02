@@ -106,14 +106,13 @@ What made it fast (each measured before and after, see [`benchmarks/fold_profile
 - **Runtime row counts**: sequence length is read from a buffer instead of being baked into WGSL, so editing a sequence recompiles nothing (**815 → 75 ms** for a length change in Chromium).
 - **Hoisted conditioning**: every block's adaLN modulation is precomputed for the whole schedule and indexed by a GPU step counter; per-sequence feature and ESM projections are computed once.
 
-Run it locally (weights are converted once; ~7 GB of downloads, research-use licence for SimpleFold):
+Nothing is converted or re-hosted: the page streams the checkpoints exactly as published (`simplefold_100M.ckpt`, 387 MB, and fair-esm's `esm2_t36_3B_UR50D.pt`, 5.7 GB) with HTTP range requests, using a small reader for PyTorch's zip + pickle format ([`src/runtime/torchCheckpoint.ts`](src/runtime/torchCheckpoint.ts)). Apple's and Meta's own CDNs do not allow cross-origin requests, so the browser fetches the same files from a [Hugging Face mirror](https://huggingface.co/OneScience-Group/SimpleFold/tree/main/weight); a local copy in `.cache/models/simplefold/` is used instead when present, and `?weights=<base url>` points it anywhere else. SimpleFold's weights are under a research-use licence.
 
 ```bash
-# see the header of scripts/simplefold_reference.py for the one-time Python setup
-python scripts/simplefold_reference.py --ref-dir .cache/simplefold-ref --out-dir .cache/models/simplefold convert
-pnpm tsx scripts/fold-presets.ts     # PDB references + ESM2 embeddings for the presets (WebGPU)
 pnpm dev                             # http://localhost:5173/fold.html
 ```
+
+The PyTorch oracle behind the parity tests is set up from the header of [`scripts/simplefold_reference.py`](scripts/simplefold_reference.py).
 
 Both models load on boot, so every sequence (presets included) is embedded and folded live; `?esm=0` skips the 5.3 GiB language model and folds the presets from precomputed embeddings. Not included: the pLDDT confidence head (it needs the 1.6B model) and multi-chain inputs.
 
@@ -145,7 +144,7 @@ pnpm dev
 - **MoE Chat (Granite-3.1-1B-A400M)**: `http://localhost:5173/chat.html?model=granite`
 - **MoE Chat (OLMoE-1B-7B-0125)**: `http://localhost:5173/chat.html?model=olmoe`
 - **Live Diffusion + Internals (SD-Turbo 512×512)**: `http://localhost:5173/diffusion.html`
-- **Protein Folding + Internals (SimpleFold-100M)**: `http://localhost:5173/fold.html` (needs locally converted weights, see above)
+- **Protein Folding + Internals (SimpleFold-100M)**: `http://localhost:5173/fold.html`
 
 ```bash
 pnpm test       # unit, gradcheck & reference-parity tests (0 GPU buffer leaks)

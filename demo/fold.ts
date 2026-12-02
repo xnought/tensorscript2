@@ -16,12 +16,20 @@ import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 // Weights
 // ---------------------------------------------------------------------------------------------
 
-/** Local dev: served by Vite from `.cache/models/simplefold` (see scripts/simplefold_reference.py). */
+/**
+ * The models are read as published (PyTorch checkpoints, no conversion): a local copy under
+ * `.cache/models/simplefold` if present, else `?weights=<base url>`, else a public Hugging Face
+ * mirror of the original files (the publishers' own CDNs do not allow cross-origin requests).
+ */
 const LOCAL_BASE = "/models/simplefold";
-/** Optional remote host of the converted weights: `?weights=<base url>` (none is configured by default). */
-const REMOTE_BASE: string | null = new URLSearchParams(location.search).get("weights");
-const FOLD_FILE = "simplefold_100M.fp16.safetensors";
-const ESM_FILE = "esm2_t36_3B.fp16.safetensors";
+const CUSTOM_BASE: string | null = new URLSearchParams(location.search).get("weights");
+const HF_MIRROR = "https://huggingface.co/OneScience-Group/SimpleFold/resolve/main/weight";
+interface WeightFile {
+  readonly file: string;
+  readonly remote: string;
+}
+const FOLD_FILE: WeightFile = { file: "simplefold_100M.ckpt", remote: `${HF_MIRROR}/simplefold_100M.ckpt` };
+const ESM_FILE: WeightFile = { file: "esm2_t36_3B_UR50D.pt", remote: `${HF_MIRROR}/esm_models/esm2_t36_3B_UR50D.pt` };
 const MAX_RESIDUES = 600;
 const LIVE_STEPS = 8;
 
@@ -127,21 +135,9 @@ async function urlExists(url: string): Promise<boolean> {
   }
 }
 
-/** Resolve a weight file against the local model cache, then the public mirror. */
-async function resolveWeightUrl(file: string): Promise<string | null> {
-  if (await urlExists(`${LOCAL_BASE}/${file}`)) return `${LOCAL_BASE}/${file}`;
-  if (REMOTE_BASE && (await urlExists(`${REMOTE_BASE}/${file}`))) return `${REMOTE_BASE}/${file}`;
-  return null;
-}
-
-async function openWeights(file: string): Promise<GgufSource> {
-  const url = await resolveWeightUrl(file);
-  if (!url) {
-    throw new Error(
-      `${file} not found. Run scripts/simplefold_reference.py convert (see its header) or pass ?weights=<base url>.`,
-    );
-  }
-  return createUrlGgufSource(url);
+async function openWeights(w: WeightFile): Promise<GgufSource> {
+  if (await urlExists(`${LOCAL_BASE}/${w.file}`)) return createUrlGgufSource(`${LOCAL_BASE}/${w.file}`);
+  return createUrlGgufSource(CUSTOM_BASE ? `${CUSTOM_BASE}/${w.file}` : w.remote);
 }
 
 /**
@@ -196,8 +192,9 @@ function chunkedSource(src: GgufSource, onBytes: (bytes: number) => void): GgufS
 async function fetchPresetEmbedding(p: Preset): Promise<Float32Array | null> {
   const cached = embedCache.get(p.sequence);
   if (cached) return cached;
-  const url = await resolveWeightUrl(`presets/${p.id}.esm.f16`);
-  if (!url) return null;
+  // Optional local cache written by scripts/fold-presets.ts (used when ESM2 is not loaded)
+  const url = `${LOCAL_BASE}/presets/${p.id}.esm.f16`;
+  if (!(await urlExists(url))) return null;
   const raw = new Uint16Array(await (await fetch(url)).arrayBuffer());
   if (raw.length !== p.sequence.length * 2560) return null;
   const emb = Float32Array.from(raw, f16ToF32);
@@ -917,7 +914,7 @@ async function runFold(live: boolean): Promise<void> {
     }
     if (!emb) {
       if (!esm) {
-        setStatus("CUSTOM SEQUENCES NEED THE ESM2-3B LANGUAGE MODEL, WHICH IS NOT LOADED (?esm=0 OR WEIGHTS MISSING)", true);
+        setStatus("CUSTOM SEQUENCES NEED THE ESM2-3B LANGUAGE MODEL, WHICH IS NOT LOADED (?esm=0 OR DOWNLOAD FAILED)", true);
         return;
       }
       setStatus(`ESM2-3B: EMBEDDING ${sequence.length} RESIDUES...`);
@@ -1075,7 +1072,7 @@ async function boot(): Promise<void> {
     setBootStep(0, "done", ctx.hasSubgroups ? "SG+TS" : "READY");
 
     setBootStep(1, "active", "STREAM");
-    setBootProgress(8, "OPENING SIMPLEFOLD-100M SAFETENSORS...");
+    setBootProgress(8, "OPENING SIMPLEFOLD-100M CHECKPOINT...");
     const src = await openWeights(FOLD_FILE);
     engine = await FoldEngine.load(src, ctx, (pct, msg) => setBootProgress(6 + pct * 0.2, msg));
     setBootStep(1, "done", `${(engine.vramBytes / 1048576).toFixed(0)} MiB`);
@@ -1118,11 +1115,10 @@ async function boot(): Promise<void> {
     setPreset(start);
 
     // Everything the pipeline needs is loaded up front: the ESM2-3B language model too, so the
-    // first fold is already embedded live. `?esm=0` (or missing weights) falls back to the
+    // first fold is already embedded live. `?esm=0` (or a failed download) falls back to the
     // precomputed preset embeddings.
     setBootStep(2, "active", "STREAM");
-    const esmAvailable = (await resolveWeightUrl(ESM_FILE)) !== null;
-    const wantEsm = esmAvailable && params.get("esm") !== "0" && params.get("bench") !== "1";
+    const wantEsm = params.get("esm") !== "0" && params.get("bench") !== "1";
     if (wantEsm) {
       await loadEsm((pct, msg) => setBootProgress(30 + pct * 0.6, msg));
     }

@@ -40,7 +40,7 @@ async function main(): Promise<void> {
   const maxGain = Number(arg("max-gain", "Infinity"));
 
   const ctx = await initWebGPU({ enableTimestamps: true });
-  const src = createFileSource(resolve(MODEL_DIR, "simplefold_100M.fp16.safetensors"));
+  const src = createFileSource(resolve(MODEL_DIR, "simplefold_100M.ckpt"));
   const engine = await FoldEngine.load(src, ctx);
 
   console.log("preset       L    steps  tau     TM (mean / best)   RMSD A (mean / best)  CA-CA A  ms/step  total s");
