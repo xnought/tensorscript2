@@ -39,7 +39,9 @@ export type KPassName =
   | "FUSE_RESIDUAL_ADD"
   | "HOIST_SMEM_METADATA"
   | "SWIGLU_EXP_CLAMP"
-  | "PARALLEL_TREE_REDUCE";
+  | "PARALLEL_TREE_REDUCE"
+  | "SPLIT_K_PARALLEL"
+  | "COALESCED_WEIGHT_TILES";
 
 export interface KernelOptOptions {
   readonly hasSubgroups?: boolean;

@@ -38,6 +38,11 @@ pnpm verify:browser -- [options]
 | `--click <selector>` | *(none)* | Click a UI element after ready (repeatable, e.g. `--click "#btn-reset"`). |
 | `--select <sel>=<val>` | *(none)* | Change a `<select>` option after ready (repeatable, e.g. `--select "#select-scene=geometry"`). |
 | `--drag <sel>=<dx>,<dy>` | *(none)* | Mouse-drag an element (e.g. 3D orbit canvas `--drag "#canvas-pred=90,-30"`). |
+| `--page <path>` | *(server root)* | Page path + query appended to the auto-started Vite URL (e.g. `--page "fold.html?preset=gb1"`). |
+| `--viewport <WxH>` | `900x700` | Browser viewport (the Mission Control pages are designed for ~`1520x1000`). |
+| `--wait-text <sel>=<text>` | *(none)* | Before any action, wait until the element's text contains `<text>` (repeatable; e.g. wait for a lazy model load). |
+| `--fill <sel>=<text>` | *(none)* | Fill an input / textarea (fires `input`, so live-typing paths run). Runs before `--click`. |
+| `--wait-metrics <text>` | *(none)* | After the actions, wait until `#metrics` contains `<text>` (e.g. `'"foldCount":2'` to measure a warm run). |
 | `--timeout <ms>` | `15000` | Timeout waiting for page load and `--wait-for`. |
 | `--headed` | `false` | Launch a visible Chromium window instead of headless mode. |
 
@@ -54,6 +59,9 @@ When adding a new interactive demo page under `demo/`, follow this tiny contract
 2. Set `document.body.dataset.ready = "true"` once WebGPU init and initial render/step succeed.
 3. On error, set `document.body.dataset.error = "true"` and log to `console.error`.
 4. After capturing a `--screenshot`, inspect it directly (e.g. with `read_file`) to confirm the canvas actually rendered as expected.
+
+### Measuring in the page, not just loading it
+Cold runs include shader compilation. To get real numbers, have the page count completed runs in `#metrics` and wait for the second one (`--click "#btn-fold" --wait-metrics '"foldCount":2'`). `fold.html?bench=1` additionally reports per-step loop vs single-submission time and the cost of a sequence-length change, which is how the shader-recompile bottleneck was found.
 
 ## 4. Extending Observability
 If you need greater browser observability than the CLI currently provides (e.g., clicking UI controls, dragging canvas orbits, asserting FPS/loss drop over time, tracing WebGPU device lost events, or dumping DOM snapshots), **implement the improvement directly in `scripts/browser-verify.ts`** and **update this `SKILL.md` file** so future runs can use it.

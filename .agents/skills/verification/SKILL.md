@@ -88,6 +88,24 @@ AUTOTUNE=1 pnpm bench -- --tier medium --flush-l2 --compare benchmarks/results/b
 
 ---
 
-## 4. Extending Observability
+## 4. Engine-Level Parity, Quality & Profiling (Folding)
+
+Hand-written engines are verified against the upstream implementation, not just against themselves:
+
+```bash
+# PyTorch oracle: converts weights and dumps every intermediate activation + a fixed-noise trajectory
+python scripts/simplefold_reference.py --ref-dir .cache/simplefold-ref --out-dir .cache/models/simplefold dump --name trpcage --seq NLYIQWLKDGGPSSGRPPPS --steps 200
+
+pnpm vitest run tests/fold_reference.test.ts   # per-activation + trajectory parity (skipped when weights are absent)
+pnpm tsx benchmarks/fold_quality.ts --steps 8,50 --max-gain 1    # TM-score / RMSD vs experimental structures
+pnpm tsx benchmarks/fold_profile.ts --preset ubiquitin --top 20  # per-kernel GPU ms + achieved GFLOP/s per GEMM
+```
+
+Notes from using these:
+- `timestamp-query` ticks are ~65 µs on Apple GPUs, so per-kernel times for small kernels read as 0 and sums under-count. Trust unprofiled wall-clock per step for totals, and micro-benchmark a kernel by repeating it 16× in one batch.
+- Build a roofline before optimizing: time every GEMM shape in isolation (repeated 16×, with distinct weight buffers so the weights are cold) against the kernel's peak on a large square product, and compare the sum with the unprofiled whole step. That separates "kernel is slow" from "shape is inefficient" from "overhead between kernels" (a dispatch costs ~3 µs).
+- When a GEMM is slow, check workgroup count and K depth before touching the tile: time that does not change with row count means the kernel is depth-bound, not throughput-bound.
+
+## 5. Extending Observability
 
 If you need greater observability than the CLI currently provides (e.g., new benchmark cases, per-pass scheduler cut logs, roofline peak probes, top-N kernel rollups, memory timelines, or subgroup/register stats), **implement the improvement directly in the CLI / profiler** (`benchmarks/`, `src/runtime/debug.ts`, `src/compiler/estimates.ts`) and **update this `SKILL.md` file** so future runs can use it.

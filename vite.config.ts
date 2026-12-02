@@ -81,6 +81,7 @@ export default defineConfig({
         main: resolve(__dirname, "demo/index.html"),
         chat: resolve(__dirname, "demo/chat.html"),
         diffusion: resolve(__dirname, "demo/diffusion.html"),
+        fold: resolve(__dirname, "demo/fold.html"),
       },
       external: ["webgpu"],
     },

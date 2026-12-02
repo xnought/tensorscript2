@@ -26,32 +26,165 @@ fn silu(x: f32) -> f32 {
   return select(0.0, x / (1.0 + exp(-max(x, -40.0))), x > -40.0);
 }`;
 
-export type LinearAct = "none" | "silu" | "gelu" | "add_residual";
+const GELU_ERF_FN = `
+fn geluErf(x: f32) -> f32 {
+  // erf via Abramowitz & Stegun 7.1.26 (|err| < 1.5e-7)
+  let z: f32 = abs(x) * 0.70710678;
+  let t: f32 = 1.0 / (1.0 + 0.3275911 * z);
+  let poly: f32 = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  let e: f32 = 1.0 - poly * exp(-min(z * z, 80.0));
+  return 0.5 * x * (1.0 + select(e, -e, x < 0.0));
+}`;
+
+export type LinearAct = "none" | "silu" | "gelu" | "gelu_erf" | "add_residual" | "add_residual_gated";
 
 /**
- * Tiled Shared-Memory GEMM with f16-packed weights (`vec4<f32>` `8×8` register upcast!):
- *   Y[m, n] = X[m, :] @ W[n, :]^T (+ bias[n])
- * Tile: 64×128×16 (`@workgroup_size(16, 8)`, 128 threads, `8×2` `vec4<f32>` accumulators = 64 outputs/thread).
+ * Per-channel gate for `act = "add_residual_gated"`: `out[m, n] += gate[n] * y[m, n]` where
+ * `gate[n] = modTable[stepState[0] * modDim + offset + n]` (adaLN-Zero gates, one table row per step).
+ */
+export interface LinearGate {
+  readonly modDim: number;
+  readonly offset: number;
+}
+
+/**
+ * Row count of a kernel: a number bakes it into the shader; `{ dim }` reads it at run time from
+ * element `dim` of a `dims: array<u32>` binding (appended after the kernel's other bindings).
+ * Runtime rows let one compiled pipeline serve every sequence length, so changing the length
+ * costs zero shader compiles.
+ */
+export type Rows = number | { readonly dim: number };
+
+export function rowsIsDynamic(rows: Rows): rows is { readonly dim: number } {
+  return typeof rows !== "number";
+}
+
+/** WGSL u32 expression for the row count (`buffer` is the name of the bound dims array). */
+export function rowsExpr(rows: Rows, buffer = "dims"): string {
+  return rowsIsDynamic(rows) ? `${buffer}[${rows.dim}u]` : `${rows}u`;
+}
+
+/** Row count for kernel summaries: the number, or `n` when it is read at run time. */
+export function rowsLabel(rows: Rows): string {
+  return rowsIsDynamic(rows) ? "n" : String(rows);
+}
+
+/** `dims` binding declaration (empty when rows are baked). */
+export function dimsBinding(rows: Rows, binding: number): string {
+  return rowsIsDynamic(rows) ? `@group(0) @binding(${binding}) var<storage, read> dims: array<u32>;` : ``;
+}
+
+/**
+ * Storage order of an f16 GEMM weight:
+ *  - "rows": row-major `[N, K]` f16 pairs (`packLinearF16U32`). The kernel gathers each
+ *    128-column x 16-k tile from 128 separate rows into workgroup memory.
+ *  - "tiled": pre-arranged in the order the kernel consumes it, `[ceil(N/128)][K padded to 16][128]`
+ *    (`packLinearTiledF16U32`). Every thread reads its 8 columns for one k as a single 16-byte
+ *    vector straight from the buffer: sequential, coalesced, and no shared-memory weight tile.
+ *    Measured 1.1-1.25x on every shape (more on small ones), bit-for-bit the same result.
+ */
+export type LinearWeightLayout = "rows" | "tiled";
+
+/** Dispatch plan for one `[M, K] @ [N, K]^T` f16 GEMM (see `planLinear`). */
+export interface LinearPlan {
+  /** Workgroup height in threads; one workgroup covers `8 * rowThreads` rows x 128 output columns. */
+  readonly rowThreads: number;
+  /** Number of K-slices run in parallel on the dispatch z-axis (1 = plain GEMM). */
+  readonly kSplit: number;
+  readonly workgroups: [number, number, number];
+}
+
+const ROW_THREAD_CHOICES = [10, 8, 6, 5, 4] as const;
+/** Below this many workgroups the GPU is under-occupied and GEMM time is set by K-loop depth. */
+const SPLIT_TARGET_WORKGROUPS = 48;
+
+/**
+ * Shape-aware plan for the tiled f16 GEMM, from measured behaviour on Apple GPUs:
+ *
+ *  - Row tile: once enough workgroups are running, time tracks the rows *computed*, so pick the
+ *    workgroup height that pads `M` the least (76 rows -> one 80-row tile instead of two 64-row
+ *    tiles, 1.4x on 76 x 768 x 4096).
+ *  - Split-K: the kernel walks K sequentially inside each workgroup, so a short-and-deep product
+ *    (76 x 2048 x 768 launches 12 workgroups) is bound by the depth of that loop while most of
+ *    the GPU idles. Slicing K over dispatch z makes the work wide instead of deep (2.6x there);
+ *    `compileLinearSplitReduceIR` then sums the slices and applies bias / activation.
+ */
+export function planLinear(M: number, K: number, N: number): LinearPlan {
+  // Leave the default 64-row tile unless another height removes at least 20% of the padded rows:
+  // small savings (240 vs 256 rows) measured as noise or a slight loss.
+  let rowThreads = 8;
+  let bestRows = Math.ceil(M / 64) * 64 * 0.8;
+  for (const ty of ROW_THREAD_CHOICES) {
+    const rows = Math.ceil(M / (8 * ty)) * 8 * ty;
+    if (rows <= bestRows) {
+      bestRows = rows - 1;
+      rowThreads = ty;
+    }
+  }
+  const rowTiles = Math.ceil(M / (8 * rowThreads));
+  const colTiles = Math.ceil(N / 128);
+  let kSplit = 1;
+  while (rowTiles * colTiles * kSplit < SPLIT_TARGET_WORKGROUPS && kSplit < 8 && K / (kSplit * 2) >= 64) kSplit *= 2;
+  return { rowThreads, kSplit, workgroups: [colTiles, rowTiles, kSplit] };
+}
+
+/**
+ * Tiled shared-memory GEMM with f16-packed weights (`vec4<f32>` 8x8 register upcast):
+ *   Y[m, n] = X[m, :] @ W[n, :]^T (+ bias[n]), then the `act` epilogue.
+ * Tile: `8 * rowThreads` rows x 128 columns x 16 K per workgroup (`@workgroup_size(16, rowThreads)`,
+ * default 64 x 128 x 16 with 128 threads); see `planLinear` for choosing `rowThreads` / `kSplit`.
+ *
+ * `weightLayout` selects how the weight buffer is stored (see `LinearWeightLayout`).
+ * Bindings: out, x, weight, [bias], then `[modTable, stepState]` for a gated residual, else
+ * `[dims]` when `M` is a runtime row count (with a gate, `stepState` doubles as dims).
+ * `kSplit > 1` computes only K-slice `wg_id.z` and writes raw partial sums `[kSplit, M, N]`;
+ * pair it with `compileLinearSplitReduceIR`.
  */
 export function compileF16LinearIR(
-  M: number,
+  M: Rows,
   K: number,
   N: number,
   hasBias: boolean,
   act: LinearAct = "none",
+  gate?: LinearGate,
+  kSplit = 1,
+  rowThreads = 8,
+  weightLayout: LinearWeightLayout = "rows",
 ): CompiledKernelIR {
   const kPairs = Math.ceil(K / 2);
-  const biasBinding = hasBias
-    ? `@group(0) @binding(3) var<storage, read> bias: array<f32>;`
-    : ``;
+  const tiled = weightLayout === "tiled";
+  const kPadded = Math.ceil(K / 16) * 16;
+  // Workgroup = 16 x rowThreads threads, each owning an 8-row x 8-column register tile.
+  const BM = 8 * rowThreads;
+  const nThreads = 16 * rowThreads;
+  const aStride = BM + 4; // bank-conflict padding
+  const gated = act === "add_residual_gated";
+  if (gated && !gate) throw new Error("[F16_LINEAR] add_residual_gated requires a gate");
+  if (kSplit > 1 && (hasBias || act !== "none")) {
+    throw new Error("[F16_LINEAR] split-K slices are raw partial sums; apply bias/activation in the reduce kernel");
+  }
+  // K range of one slice (a multiple of the 16-wide K tile); slice index = dispatch z
+  const kSlice = kSplit > 1 ? Math.ceil(K / kSplit / 16) * 16 : K;
+  const gateBinding = hasBias ? 4 : 3;
+  // With a gate, `stepState` doubles as the dims buffer; otherwise dims is appended last.
+  const mExpr = rowsExpr(M, gated ? "stepState" : "dims");
+  const biasBinding =
+    (hasBias ? `@group(0) @binding(3) var<storage, read> bias: array<f32>;` : ``) +
+    (gated
+      ? `\n@group(0) @binding(${gateBinding}) var<storage, read> modTable: array<f32>;\n@group(0) @binding(${gateBinding + 1}) var<storage, read> stepState: array<u32>;`
+      : `\n${dimsBinding(M, gateBinding)}`);
+  const gatePrelude = gated ? `\n  let gateBase: u32 = stepState[0] * ${gate!.modDim}u + ${gate!.offset}u;` : ``;
+  const rowExpr = (gmExpr: string) => (kSplit > 1 ? `(wg_id.z * numRows + ${gmExpr})` : gmExpr);
   const biasExpr = (gnExpr: string) => (hasBias ? ` + bias[${gnExpr}]` : ``);
   const storeStmt = (gmExpr: string, gnExpr: string, valExpr: string) => {
     if (act === "silu") return `outY[${gmExpr} * ${N}u + ${gnExpr}] = silu(${valExpr});`;
     if (act === "gelu") return `outY[${gmExpr} * ${N}u + ${gnExpr}] = geluExact(${valExpr});`;
+    if (act === "gelu_erf") return `outY[${gmExpr} * ${N}u + ${gnExpr}] = geluErf(${valExpr});`;
     if (act === "add_residual") return `outY[${gmExpr} * ${N}u + ${gnExpr}] += ${valExpr};`;
-    return `outY[${gmExpr} * ${N}u + ${gnExpr}] = ${valExpr};`;
+    if (gated) return `outY[${gmExpr} * ${N}u + ${gnExpr}] += modTable[gateBase + ${gnExpr}] * ${valExpr};`;
+    return `outY[${rowExpr(gmExpr)} * ${N}u + ${gnExpr}] = ${valExpr};`;
   };
-  const actHelper = act === "silu" ? SILU_FN : act === "gelu" ? GELU_FN : "";
+  const actHelper = act === "silu" ? SILU_FN : act === "gelu" ? GELU_FN : act === "gelu_erf" ? GELU_ERF_FN : "";
 
   // Tile: BM=64, BN=128, BK=16, wgX=16, wgY=8 (128 threads)
   // tileA: transposed [BK=16][BM+4=68] f32 (4,352 bytes)
@@ -62,10 +195,18 @@ export function compileF16LinearIR(
   }
   const fmaLines: string[] = [];
   for (let tm = 0; tm < 8; tm++) {
-    fmaLines.push(`      let a_${tm}: f32 = tileA[kk * 68u + lid.y * 8u + ${tm}u];`);
+    fmaLines.push(`      let a_${tm}: f32 = tileA[kk * ${aStride}u + lid.y * 8u + ${tm}u];`);
   }
-  fmaLines.push(`      let b_0: vec4<f32> = tileB[kk * 33u + lid.x * 2u];`);
-  fmaLines.push(`      let b_1: vec4<f32> = tileB[kk * 33u + lid.x * 2u + 1u];`);
+  if (tiled) {
+    // One coalesced 16-byte load gives this thread's 8 output columns for k; the 16 x-threads of
+    // a row read adjacent vectors, so each k is one sequential 256-byte line of the weight tile.
+    fmaLines.push(`      let wv: vec4<u32> = weightF16[wBase + (kt + kk) * 16u];`);
+    fmaLines.push(`      let b_0: vec4<f32> = vec4<f32>(unpack2x16float(wv.x), unpack2x16float(wv.y));`);
+    fmaLines.push(`      let b_1: vec4<f32> = vec4<f32>(unpack2x16float(wv.z), unpack2x16float(wv.w));`);
+  } else {
+    fmaLines.push(`      let b_0: vec4<f32> = tileB[kk * 33u + lid.x * 2u];`);
+    fmaLines.push(`      let b_1: vec4<f32> = tileB[kk * 33u + lid.x * 2u + 1u];`);
+  }
   for (let tm = 0; tm < 8; tm++) {
     fmaLines.push(`      acc_${tm}_0 = fma(vec4<f32>(a_${tm}), b_0, acc_${tm}_0);`);
     fmaLines.push(`      acc_${tm}_1 = fma(vec4<f32>(a_${tm}), b_1, acc_${tm}_1);`);
@@ -75,7 +216,7 @@ export function compileF16LinearIR(
   const storeLines: string[] = [];
   for (let tm = 0; tm < 8; tm++) {
     storeLines.push(`  { let gm: u32 = wgRow + lid.y * 8u + ${tm}u;`);
-    storeLines.push(`    if (gm < ${M}u) {`);
+    storeLines.push(`    if (gm < numRows) {`);
     for (let t4 = 0; t4 < 2; t4++) {
       storeLines.push(`      let gnBase_${t4}: u32 = wgCol + (lid.x * 2u + ${t4}u) * 4u;`);
       for (let q = 0; q < 4; q++) {
@@ -88,40 +229,9 @@ export function compileF16LinearIR(
     storeLines.push(`    } }`);
   }
 
-  const wgsl = `
-@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
-@group(0) @binding(1) var<storage, read> inX: array<f32>;
-@group(0) @binding(2) var<storage, read> weightF16: array<u32>;
-${biasBinding}
-
-var<workgroup> tileA: array<f32, 1088>;      // 16 * 68
-var<workgroup> tileB: array<vec4<f32>, 528>; // 16 * 33
-${actHelper}
-
-@compute @workgroup_size(16, 8)
-fn main(
-  @builtin(workgroup_id) wg_id: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
-) {
-  let wgRow: u32 = wg_id.y * 64u;
-  let wgCol: u32 = wg_id.x * 128u;
-  let tid: u32 = lid.y * 16u + lid.x;
-${accDecls.join("\n")}
-
-  for (var kt: u32 = 0u; kt < ${K}u; kt += 16u) {
-    // Cooperative load tileA [16 x 64] transposed from inX[M, K] (8 floats/thread)
-    for (var i: u32 = tid; i < 1024u; i += 128u) {
-      let r: u32 = i >> 4u;
-      let c: u32 = i & 15u;
-      let gm: u32 = wgRow + r;
-      let gk: u32 = kt + c;
-      var v: f32 = 0.0;
-      if (gm < ${M}u && gk < ${K}u) { v = inX[gm * ${K}u + gk]; }
-      tileA[c * 68u + r] = v;
-    }
-    // Cooperative load tileB [16 x 32 vec4] from f16x2 weightF16[N, K/2]
-    // 128 threads load 32 n-groups * 8 k-pairs = 256 pairs of (4 n x 2 k) -> 2 iters/thread!
-    for (var i: u32 = tid; i < 256u; i += 128u) {
+  const tileBLoad = `    // Cooperative load tileB [16 x 32 vec4] from f16x2 weightF16[N, K/2]:
+    // 32 n-groups * 8 k-pairs = 256 pairs of (4 n x 2 k)
+    for (var i: u32 = tid; i < 256u; i += ${nThreads}u) {
       let n4: u32 = i >> 3u;     // 0..31 (4 consecutive output rows)
       let kp: u32 = i & 7u;      // 0..7 (2 consecutive k cols)
       let gn0: u32 = wgCol + n4 * 4u;
@@ -139,7 +249,41 @@ ${accDecls.join("\n")}
       tileB[(kp * 2u) * 33u + n4] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
       tileB[(kp * 2u + 1u) * 33u + n4] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
     }
-    workgroupBarrier();
+`;
+
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+@group(0) @binding(2) var<storage, read> weightF16: ${tiled ? `array<vec4<u32>>` : `array<u32>`};
+${biasBinding}
+
+var<workgroup> tileA: array<f32, ${16 * aStride}>;
+${tiled ? `` : `var<workgroup> tileB: array<vec4<f32>, 528>; // 16 * 33`}
+${actHelper}
+
+@compute @workgroup_size(16, ${rowThreads})
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let wgRow: u32 = wg_id.y * ${BM}u;
+  let wgCol: u32 = wg_id.x * 128u;
+  let tid: u32 = lid.y * 16u + lid.x;
+  let numRows: u32 = ${mExpr};${tiled ? `\n  let wBase: u32 = wg_id.x * ${kPadded * 16}u + lid.x;` : ``}${gatePrelude}
+${accDecls.join("\n")}
+
+  ${kSplit > 1 ? `let kStart: u32 = wg_id.z * ${kSlice}u;\n  let kEnd: u32 = min(kStart + ${kSlice}u, ${K}u);\n  for (var kt: u32 = kStart; kt < kEnd; kt += 16u) {` : `for (var kt: u32 = 0u; kt < ${K}u; kt += 16u) {`}
+    // Cooperative load tileA [16 x BM] transposed from inX[M, K]
+    for (var i: u32 = tid; i < ${16 * BM}u; i += ${nThreads}u) {
+      let r: u32 = i >> 4u;
+      let c: u32 = i & 15u;
+      let gm: u32 = wgRow + r;
+      let gk: u32 = kt + c;
+      var v: f32 = 0.0;
+      if (gm < numRows && gk < ${K}u) { v = inX[gm * ${K}u + gk]; }
+      tileA[c * ${aStride}u + r] = v;
+    }
+${tiled ? `` : tileBLoad}    workgroupBarrier();
 
     for (var kk: u32 = 0u; kk < 16u; kk++) {
 ${fmaLines.join("\n")}
@@ -149,10 +293,70 @@ ${fmaLines.join("\n")}
 ${storeLines.join("\n")}
 }`;
   const passes: KPassName[] = ["PACK_F16_WEIGHTS", "VECTORIZE_VEC4", "REGISTER_BLOCK_2ROWS"];
-  if (act === "add_residual") passes.push("FUSE_RESIDUAL_ADD");
-  return wrapCustomIR(`F16_LINEAR_${act.toUpperCase()}`, [16, 8, 1], wgsl, passes, [
-    `GEMM.f16x2.vec4 out[${M}, ${N}] = X[${M}, ${K}] @ W_f16[${N}, ${K}]^T`,
-    `UPCAST TILE 64x128x16 (8x8 vec4 reg tile, bank-pad), bias=${hasBias}, act=${act}`,
+  if (tiled) passes.push("COALESCED_WEIGHT_TILES");
+  if (act === "add_residual" || gated) passes.push("FUSE_RESIDUAL_ADD");
+  if (kSplit > 1) {
+    passes.push("SPLIT_K_PARALLEL");
+    return wrapCustomIR(`F16_LINEAR_SPLIT_K${kSplit}`, [16, rowThreads, 1], wgsl, passes, [
+      `GEMM.f16x2.vec4 part[${kSplit}, ${rowsLabel(M)}, ${N}] = X[${rowsLabel(M)}, k-slice] @ W_f16[${N}, k-slice]^T`,
+      `SPLIT-K: ${kSplit} slices of ${kSlice} on dispatch z (wide instead of deep), UPCAST TILE ${BM}x128x16`,
+    ]);
+  }
+  return wrapCustomIR(`F16_LINEAR_${act.toUpperCase()}`, [16, rowThreads, 1], wgsl, passes, [
+    `GEMM.f16x2.vec4 out[${rowsLabel(M)}, ${N}] = X[${rowsLabel(M)}, ${K}] @ W_f16[${N}, ${K}]^T`,
+    `UPCAST TILE ${BM}x128x16 (8x8 vec4 reg tile, bank-pad), bias=${hasBias}, act=${act}`,
+  ]);
+}
+
+/**
+ * Sum the `kSplit` partial products of a split-K GEMM and apply the epilogue:
+ *   y = sum_s part[s, m, n] (+ bias[n]) ; out = act(y) | out += y | out += gate[n] * y
+ * Bindings: out, part, [bias], [modTable, stepState].
+ */
+export function compileLinearSplitReduceIR(
+  M: Rows,
+  N: number,
+  kSplit: number,
+  hasBias: boolean,
+  act: LinearAct = "none",
+  gate?: LinearGate,
+): CompiledKernelIR {
+  const gated = act === "add_residual_gated";
+  if (gated && !gate) throw new Error("[SPLIT_REDUCE] add_residual_gated requires a gate");
+  const gateBinding = hasBias ? 3 : 2;
+  const mExpr = rowsExpr(M, gated ? "stepState" : "dims");
+  const sumTerms = Array.from({ length: kSplit }, (_, sIdx) => (sIdx === 0 ? `part[i]` : `part[${sIdx}u * total + i]`)).join(" + ");
+  const store =
+    act === "silu" ? `outY[i] = silu(y);`
+    : act === "gelu" ? `outY[i] = geluExact(y);`
+    : act === "gelu_erf" ? `outY[i] = geluErf(y);`
+    : act === "add_residual" ? `outY[i] += y;`
+    : gated ? `outY[i] += modTable[stepState[0] * ${gate!.modDim}u + ${gate!.offset}u + n] * y;`
+    : `outY[i] = y;`;
+  const helper = act === "silu" ? SILU_FN : act === "gelu" ? GELU_FN : act === "gelu_erf" ? GELU_ERF_FN : "";
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> part: array<f32>;
+${hasBias ? `@group(0) @binding(2) var<storage, read> bias: array<f32>;` : ``}
+${gated ? `@group(0) @binding(${gateBinding}) var<storage, read> modTable: array<f32>;\n@group(0) @binding(${gateBinding + 1}) var<storage, read> stepState: array<u32>;` : dimsBinding(M, gateBinding)}
+${helper}
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let i: u32 = (wg_id.y * 32768u + wg_id.x) * 256u + lid.x;
+  let total: u32 = ${mExpr} * ${N}u;
+  if (i >= total) { return; }
+  let n: u32 = i % ${N}u;
+  let y: f32 = ${sumTerms}${hasBias ? ` + bias[n]` : ``};
+  ${store}
+}`;
+  const passes: KPassName[] = ["SPLIT_K_PARALLEL"];
+  if (act === "add_residual" || gated) passes.push("FUSE_RESIDUAL_ADD");
+  return wrapCustomIR(`SPLIT_K_REDUCE_${act.toUpperCase()}`, [256, 1, 1], wgsl, passes, [
+    `REDUCE out[${rowsLabel(M)}, ${N}] = epilogue(sum of ${kSplit} K-slices), bias=${hasBias}, act=${act}`,
   ]);
 }
 
@@ -417,7 +621,7 @@ fn main(
  * Vectorized LayerNorm over last axis `[M, C]`.
  * Dispatch: [M, 1, 1], @workgroup_size(256).
  */
-export function compileLayerNormIR(M: number, C: number, eps = 1e-5): CompiledKernelIR {
+export function compileLayerNormIR(M: Rows, C: number, eps = 1e-5): CompiledKernelIR {
   const wgsl = `
 @group(0) @binding(0) var<storage, read_write> outY: array<f32>;
 @group(0) @binding(1) var<storage, read> inX: array<f32>;
@@ -433,8 +637,7 @@ fn main(
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   let row: u32 = wg_id.x;
-  if (row >= ${M}u) { return; }
-  let tid: u32 = lid.x;
+${rowsIsDynamic(M) ? `` : `  if (row >= ${M}u) { return; }\n`}  let tid: u32 = lid.x;
   let base: u32 = row * ${C}u;
 
   var s1: f32 = 0.0;
@@ -463,7 +666,7 @@ fn main(
   }
 }`;
   return wrapCustomIR("LAYERNORM", [256, 1, 1], wgsl, ["PARALLEL_TREE_REDUCE"], [
-    `LAYERNORM [${M}, ${C}] eps=${eps}`,
+    `LAYERNORM [${rowsLabel(M)}, ${C}] eps=${eps}`,
   ]);
 }
 

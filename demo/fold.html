@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TensorScript v2 — WebGPU Protein Folding &amp; Internals</title>
+    <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #020403;
+        --bg-panel: #050a07;
+        --bg-inset: #030705;
+        --border: #17331e;
+        --border-strong: #275833;
+        --text: #c7ecd0;
+        --text-dim: #6f9e79;
+        --green: #7ee787;
+        --green-bright: #a7f7ae;
+        --amber: #f0b45b;
+        --err: #ff6b6b;
+      }
+
+      * {
+        box-sizing: border-box;
+        border-radius: 0 !important;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.22) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.22) 1px, transparent 1px);
+        background-size: 24px 24px;
+        color: var(--text);
+        font-family: "Share Tech Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+
+      .shell {
+        max-width: 1520px;
+        margin: 0 auto;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        min-height: 100vh;
+      }
+
+      /* ── Boot Overlay ── */
+      #boot-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.24) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.24) 1px, transparent 1px);
+        background-size: 24px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        opacity: 1;
+        transition: opacity 260ms ease, transform 260ms ease;
+      }
+      #boot-screen.boot-exit { opacity: 0; transform: scale(1.015); pointer-events: none; }
+      #boot-screen.boot-hidden { display: none; }
+
+      .boot-frame {
+        width: 100%;
+        max-width: 580px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+      }
+      .boot-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 14px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+      .boot-brand { display: flex; align-items: center; gap: 12px; }
+      .boot-logo { width: 38px; height: 38px; display: block; }
+      .boot-title {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 1;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+      .boot-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+      .boot-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+      .boot-step {
+        display: grid;
+        grid-template-columns: 28px 1fr auto;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 10px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        font-size: 11px;
+        color: var(--text-dim);
+      }
+      .boot-step.active { border-color: var(--border-strong); color: var(--text); }
+      .boot-step.done { color: var(--green); }
+      .boot-step.error { border-color: var(--err); color: var(--err); }
+      .boot-bar-wrap {
+        height: 8px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        margin-top: 4px;
+        overflow: hidden;
+      }
+      .boot-bar-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--green);
+        transition: width 120ms linear;
+      }
+      .boot-status { font-size: 11px; color: var(--text-dim); display: flex; justify-content: space-between; }
+
+      /* ── Topbar ── */
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 12px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+        flex-wrap: wrap;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .brand img { width: 32px; height: 32px; display: block; }
+      .brand-title {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 0.95;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+      .brand-sub { font-size: 10px; color: var(--text-dim); letter-spacing: 0.08em; }
+
+      .nav-links { display: flex; gap: 6px; align-items: center; }
+      .nav-link {
+        text-decoration: none;
+        padding: 5px 10px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+        background: var(--bg-inset);
+        font-size: 11px;
+        letter-spacing: 0.06em;
+      }
+      .nav-link:hover { border-color: var(--border-strong); color: var(--text); }
+      .nav-link.active { border-color: var(--green); color: var(--green); background: rgba(126, 231, 135, 0.07); }
+
+      .controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+      select, button, input[type="text"], input[type="number"] {
+        font-family: inherit;
+        font-size: 11px;
+        line-height: 1.25;
+        color: var(--text);
+        background-color: var(--bg-inset);
+        border: 1px solid var(--border-strong);
+        padding: 5px 8px;
+        outline: none;
+        -webkit-appearance: none;
+        appearance: none;
+      }
+      select {
+        color-scheme: dark;
+        cursor: pointer;
+        letter-spacing: 0.05em;
+        padding: 5px 24px 5px 9px;
+        color: var(--green);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='7' height='5' viewBox='0 0 7 5' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h7v1H6v1H5v1H4v1H3V3H2V2H1V1H0z' fill='%237ee787'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 8px center;
+        background-size: 7px 5px;
+      }
+      select option {
+        background: #050a07;
+        color: #c7ecd0;
+      }
+      select:hover, select:focus-visible {
+        background-color: #0d1a10;
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+      button { cursor: pointer; letter-spacing: 0.05em; }
+      button:hover:not(:disabled) { border-color: var(--green); color: var(--green); }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      button.primary {
+        background: rgba(126, 231, 135, 0.12);
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+      button.toggle-on {
+        background: rgba(126, 231, 135, 0.16);
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+
+      /* ── Main Grid ── */
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(480px, 600px) minmax(420px, 1fr);
+        gap: 10px;
+        align-items: start;
+      }
+
+      .card {
+        background: var(--bg-panel);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+      }
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        color: var(--green);
+      }
+      .card-head > span:first-child { white-space: nowrap; }
+      .card-head-meta { color: var(--text-dim); font-size: 10px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+      /* ── Left: 3D structure viewer + sequence + trajectory ── */
+      .canvas-stage {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 1 / 1.08;
+        background: #000;
+        border-bottom: 1px solid var(--border);
+        overflow: hidden;
+        cursor: grab;
+        touch-action: none;
+      }
+      .canvas-stage.dragging { cursor: grabbing; }
+      #view-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+      .canvas-hud {
+        position: absolute;
+        left: 8px;
+        right: 8px;
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        pointer-events: none;
+        font-size: 10px;
+      }
+      .canvas-hud.top { top: 8px; }
+      .canvas-hud.bottom { bottom: 8px; }
+      .hud-pill {
+        background: rgba(2, 4, 3, 0.84);
+        border: 1px solid var(--border-strong);
+        padding: 2px 6px;
+        color: var(--green);
+        white-space: nowrap;
+      }
+      .hud-pill.dim { color: var(--text-dim); }
+
+      .view-opts {
+        display: flex;
+        gap: 4px;
+        flex-wrap: nowrap;
+        white-space: nowrap;
+        align-items: center;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border);
+      }
+      .view-opts .spacer { flex: 1; }
+
+      .traj-box {
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--border);
+      }
+      #traj-slider {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 100%;
+        height: 9px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border-strong);
+        outline: none;
+        padding: 0;
+      }
+      #traj-slider::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 9px;
+        height: 17px;
+        background: var(--green);
+        border: 0;
+        cursor: pointer;
+      }
+      #traj-slider::-moz-range-thumb { width: 9px; height: 17px; background: var(--green); border: 0; cursor: pointer; }
+      #traj-label { font-size: 10px; color: var(--text-dim); min-width: 132px; text-align: right; }
+
+      .seq-box { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+      .seq-row { display: flex; gap: 6px; align-items: stretch; }
+      #seq-input {
+        flex: 1;
+        padding: 8px 10px;
+        font-family: inherit;
+        font-size: 12.5px;
+        line-height: 1.45;
+        letter-spacing: 0.08em;
+        color: var(--text);
+        background: var(--bg-inset);
+        border: 1px solid var(--border-strong);
+        min-height: 74px;
+        max-height: 170px;
+        resize: vertical;
+        outline: none;
+        word-break: break-all;
+      }
+      #seq-input:focus { border-color: var(--green); }
+      .seq-side { display: flex; flex-direction: column; gap: 4px; }
+      .seq-side button { flex: 1; min-width: 78px; }
+      .seq-status { display: flex; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--text-dim); }
+      .seq-status .err { color: var(--err); }
+      .presets { display: flex; gap: 5px; flex-wrap: wrap; }
+      .preset-btn { font-size: 10px; padding: 3px 7px; border: 1px solid var(--border); color: var(--text-dim); }
+      .preset-btn.active { border-color: var(--green); color: var(--green-bright); background: rgba(126, 231, 135, 0.1); }
+
+      /* ── Right column ── */
+      .right-col { display: flex; flex-direction: column; gap: 10px; }
+
+      .meters {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        border-bottom: 1px solid var(--border);
+      }
+      .meter { padding: 8px 10px; border-right: 1px solid var(--border); }
+      .meter:last-child { border-right: none; }
+      .meter-label { font-size: 10px; color: var(--text-dim); letter-spacing: 0.06em; }
+      .meter-val {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 1.05;
+        color: var(--green);
+      }
+
+      .stages-box {
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .stage-row {
+        display: grid;
+        grid-template-columns: 168px 1fr 68px;
+        align-items: center;
+        gap: 8px;
+        font-size: 10px;
+      }
+      .stage-name { color: var(--text-dim); }
+      .stage-track { height: 7px; background: var(--bg-inset); border: 1px solid var(--border); }
+      .stage-fill { height: 100%; width: 0%; background: var(--green); transition: width 120ms linear; }
+      .stage-ms { text-align: right; color: var(--text); }
+
+      .lamps { display: flex; gap: 5px; flex-wrap: wrap; padding: 0 10px 8px; }
+      .lamp { font-size: 9px; padding: 2px 6px; border: 1px solid var(--border); color: var(--text-dim); letter-spacing: 0.06em; }
+      .lamp.on { border-color: var(--green); color: var(--green-bright); background: rgba(126, 231, 135, 0.12); }
+      .lamp.busy { border-color: var(--amber); color: var(--amber); }
+
+      /* ── Internals: attention, distance map, ESM mix ── */
+      .internals-grid {
+        padding: 8px 10px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
+      .internal-pane { border: 1px solid var(--border); background: var(--bg-inset); display: flex; flex-direction: column; min-width: 0; }
+      .internal-pane canvas {
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        image-rendering: pixelated;
+        display: block;
+        background: #000;
+      }
+      .internal-label {
+        padding: 4px 6px;
+        font-size: 10px;
+        color: var(--text-dim);
+        border-top: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        white-space: nowrap;
+        overflow: hidden;
+      }
+      .internal-label select { font-size: 10px; padding: 0 20px 0 5px; }
+
+      /* ── Kernel IR / WGSL Inspector ── */
+      .view-toggle { display: flex; gap: 4px; }
+      .vtab {
+        padding: 2px 7px;
+        font-size: 10px;
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        color: var(--text-dim);
+      }
+      .vtab.active {
+        border-color: var(--green);
+        color: var(--green-bright);
+        background: rgba(126, 231, 135, 0.12);
+      }
+      .kernel-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      .kernel-tab {
+        font-size: 10px;
+        padding: 3px 6px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+      }
+      .kernel-tab.active {
+        border-color: var(--green);
+        color: var(--green-bright);
+        background: rgba(126, 231, 135, 0.1);
+      }
+      .opt-passes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-inset);
+      }
+      .pass-badge {
+        font-size: 9px;
+        padding: 2px 5px;
+        border: 1px solid var(--border-strong);
+        color: var(--green);
+      }
+      #wgsl-view {
+        margin: 0;
+        padding: 8px 10px;
+        background: var(--bg-inset);
+        color: var(--text);
+        font-size: 10.5px;
+        max-height: 220px;
+        overflow: auto;
+        white-space: pre;
+      }
+
+      #wgsl-view { max-height: 150px; }
+
+      @media (max-width: 1020px) {
+        .workspace { grid-template-columns: 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="boot-screen">
+      <div class="boot-frame">
+        <div class="boot-head">
+          <div class="boot-brand">
+            <img class="boot-logo" src="./logo.svg" alt="TensorScript v2" />
+            <div>
+              <div class="boot-title">TENSORSCRIPT_V2 // FOLD</div>
+              <div class="boot-sub">SIMPLEFOLD-100M ALL-ATOM PROTEIN FOLDING ON WEBGPU</div>
+            </div>
+          </div>
+          <div id="boot-pct" style="font-family: VT323, monospace; font-size: 26px; color: var(--green)">0%</div>
+        </div>
+        <div class="boot-body">
+          <div class="boot-step active" id="bstep-0"><span>01</span><span>WEBGPU ADAPTER, SUBGROUPS &amp; TIMESTAMPS</span><span id="bstat-0">INIT</span></div>
+          <div class="boot-step" id="bstep-1"><span>02</span><span>STREAM SIMPLEFOLD-100M FOLDING MODEL (193 MB FP16)</span><span id="bstat-1">WAIT</span></div>
+          <div class="boot-step" id="bstep-2"><span>03</span><span>STREAM ESM2-3B LANGUAGE MODEL (5.3 GiB FP16)</span><span id="bstat-2">WAIT</span></div>
+          <div class="boot-step" id="bstep-3"><span>04</span><span>COMPILE KERNEL IR, EMBED &amp; FIRST FOLD</span><span id="bstat-3">WAIT</span></div>
+          <div class="boot-bar-wrap"><div class="boot-bar-fill" id="boot-bar"></div></div>
+          <div class="boot-status">
+            <span id="boot-msg">INITIALIZING WEBGPU DEVICE...</span>
+            <span>SIMPLEFOLD 97M + ESM2 2.8B</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="./logo.svg" alt="TensorScript v2" />
+          <div>
+            <div class="brand-title">TENSORSCRIPT_V2 // FOLD</div>
+            <div class="brand-sub">SIMPLEFOLD-100M · SEQUENCE → ALL-ATOM STRUCTURE · 100% LOCAL WEBGPU</div>
+          </div>
+        </div>
+
+        <nav class="nav-links">
+          <a class="nav-link" href="./index.html">3DGS TRAINER</a>
+          <a class="nav-link" href="./chat.html">MOE CHAT</a>
+          <a class="nav-link" href="./diffusion.html">DIFFUSION</a>
+          <a class="nav-link active" href="./fold.html">FOLD</a>
+        </nav>
+
+        <div class="controls">
+          <select id="steps-select" aria-label="Sampler steps">
+            <option value="10">10 STEPS</option>
+            <option value="20">20 STEPS</option>
+            <option value="50" selected>50 STEPS</option>
+            <option value="100">100 STEPS</option>
+            <option value="200">200 STEPS</option>
+            <option value="500">500 STEPS</option>
+          </select>
+          <select id="sampler-select" aria-label="Sampler">
+            <option value="capped" selected>SDE · CAPPED GAIN</option>
+            <option value="reference">SDE · REFERENCE</option>
+          </select>
+          <input id="seed-input" type="number" value="0" style="width: 72px" aria-label="Seed" />
+          <button id="btn-rand-seed" type="button">SEED</button>
+          <button id="btn-live" type="button" class="toggle-on">LIVE TYPE: ON</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="card">
+          <div class="card-head">
+            <span>PREDICTED STRUCTURE</span>
+            <span class="card-head-meta" id="output-meta">—</span>
+          </div>
+          <div class="canvas-stage" id="canvas-stage">
+            <canvas id="view-canvas"></canvas>
+            <div class="canvas-hud top">
+              <span class="hud-pill" id="hud-step">STEP 0/0</span>
+              <span class="hud-pill" id="hud-score">—</span>
+            </div>
+            <div class="canvas-hud bottom">
+              <span class="hud-pill dim" id="hud-legend">N-TERM ▮▮▮▮▮▮ C-TERM</span>
+              <span class="hud-pill dim">DRAG TO ORBIT · SCROLL TO ZOOM</span>
+            </div>
+          </div>
+
+          <div class="traj-box">
+            <button type="button" id="btn-play" class="primary">▶ PLAY</button>
+            <input type="range" id="traj-slider" min="0" max="0" value="0" step="1" aria-label="Trajectory step" />
+            <span id="traj-label">t = 0.000</span>
+          </div>
+
+          <div class="view-opts">
+            <div class="view-toggle">
+              <button type="button" class="vtab active" id="ttab-yt" title="The sampled coordinates at this step">yₜ SAMPLE</button>
+              <button type="button" class="vtab" id="ttab-x1" title="The model's estimate of the final structure at this step">x̂₁ ESTIMATE</button>
+            </div>
+            <span class="spacer"></span>
+            <button type="button" class="vtab active" id="opt-atoms">ATOMS</button>
+            <button type="button" class="vtab active" id="opt-ref" title="Overlay the experimental C-alpha trace once the fold is within 3 Å of it">EXPERIMENT</button>
+            <button type="button" class="vtab active" id="opt-arcs" title="Top-L long-range attention pairs of the selected trunk block. Green: in contact in the final fold. Amber: not.">ARCS</button>
+            <button type="button" class="vtab" id="opt-dev" title="Colour residues by distance from the experimental structure">DEVIATION</button>
+            <button type="button" class="vtab active" id="opt-spin">SPIN</button>
+            <button type="button" class="vtab" id="btn-pdb" title="Download the displayed frame as a PDB file">PDB</button>
+          </div>
+
+          <form class="seq-box" id="seq-form">
+            <div class="seq-row">
+              <textarea
+                id="seq-input"
+                rows="3"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="Amino-acid sequence, one-letter codes (Enter to fold, Shift+Enter for newline)"
+              ></textarea>
+              <div class="seq-side">
+                <button type="submit" class="primary" id="btn-fold">FOLD</button>
+              </div>
+            </div>
+            <div class="seq-status">
+              <span id="status">BOOTING...</span>
+              <span id="seq-info">0 RESIDUES</span>
+            </div>
+            <div class="presets" id="presets"></div>
+          </form>
+        </section>
+
+        <section class="right-col">
+          <div class="card">
+            <div class="card-head">
+              <span>METRICS</span>
+              <span class="card-head-meta" id="gpu-ts-badge">TIMESTAMP QUERY: CHECKING</span>
+            </div>
+            <div class="meters">
+              <div class="meter"><div class="meter-label">FOLD MS</div><div class="meter-val" id="m-total">0</div></div>
+              <div class="meter"><div class="meter-label">MS / STEP</div><div class="meter-val" id="m-step">0</div></div>
+              <div class="meter"><div class="meter-label">TM-SCORE</div><div class="meter-val" id="m-tm">—</div></div>
+              <div class="meter"><div class="meter-label">Cα RMSD Å</div><div class="meter-val" id="m-rmsd">—</div></div>
+              <div class="meter"><div class="meter-label">VRAM GIB</div><div class="meter-val" id="m-vram">0.00</div></div>
+            </div>
+            <div class="stages-box" id="stages-box"></div>
+            <div class="lamps">
+              <span class="lamp" id="lamp-fold">FOLDING</span>
+              <span class="lamp" id="lamp-sg">SUBGROUPS</span>
+              <span class="lamp" id="lamp-ts">TIMESTAMPS</span>
+              <span class="lamp on">F16 WEIGHTS</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span>MODEL INTERNALS</span>
+              <span class="card-head-meta" id="internals-meta">—</span>
+            </div>
+            <div class="internals-grid">
+              <div class="internal-pane">
+                <canvas id="attn-canvas" width="64" height="64"></canvas>
+                <div class="internal-label">
+                  <span>ATTENTION</span>
+                  <select id="attn-block" aria-label="Trunk block"></select>
+                </div>
+              </div>
+              <div class="internal-pane">
+                <canvas id="dist-canvas" width="64" height="64"></canvas>
+                <div class="internal-label"><span>Cα DISTANCE</span><span id="dist-label">PRED ◥ ◣ EXP</span></div>
+              </div>
+              <div class="internal-pane">
+                <canvas id="resid-canvas" width="320" height="320" style="image-rendering: auto"></canvas>
+                <div class="internal-label"><span id="resid-label">DEVIATION</span><span id="resid-scale">Å</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span>COMPILED IR &amp; WGSL KERNELS</span>
+              <div style="display: flex; align-items: center; gap: 8px">
+                <span class="card-head-meta" id="kernel-count">0 SHADERS</span>
+                <div class="view-toggle">
+                  <button type="button" class="vtab active" id="vtab-ir">KERNEL IR</button>
+                  <button type="button" class="vtab" id="vtab-wgsl">WGSL</button>
+                </div>
+              </div>
+            </div>
+            <div class="kernel-tabs" id="kernel-tabs"></div>
+            <div class="opt-passes" id="k-opt-passes"></div>
+            <pre id="wgsl-view"></pre>
+          </div>
+        </section>
+      </main>
+      <pre id="metrics" hidden></pre>
+    </div>
+
+    <script type="module" src="./fold.ts"></script>
+  </body>
+</html>

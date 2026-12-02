@@ -118,6 +118,48 @@ export function packLinearF16U32(raw: Uint8Array, info: SafetensorInfo): Uint32A
   throw new Error(`[safetensors] Unsupported dtype ${info.dtype} for ${info.name}`);
 }
 
+/** A tensor's values as f16 bits: a zero-copy view when the file already stores F16, else converted. */
+export function f16ViewOf(raw: Uint8Array, info: SafetensorInfo): Uint16Array {
+  const count = info.shape.reduce((a, b) => a * b, 1);
+  if (info.dtype === "F16") {
+    if (raw.byteOffset % 2 === 0) return new Uint16Array(raw.buffer, raw.byteOffset, count);
+    return new Uint16Array(raw.slice().buffer, 0, count);
+  }
+  const f32 = decodeSafetensorF32(raw, info);
+  const out = new Uint16Array(count);
+  for (let i = 0; i < count; i++) out[i] = f32ToF16(f32[i]!);
+  return out;
+}
+
+/**
+ * Arrange a row-major f16 weight `[N, K]` in the order the tiled GEMM consumes it:
+ * `[ceil(N / 128) column tiles][K padded to a multiple of 16][128 columns]`, zero padded.
+ * Thread x of a workgroup then reads its 8 output columns for one k as a single `vec4<u32>`.
+ */
+export function packLinearTiledF16U32(f16: Uint16Array, N: number, K: number): Uint32Array {
+  const colTiles = Math.ceil(N / 128);
+  const kPadded = Math.ceil(K / 16) * 16;
+  const out = new Uint16Array(colTiles * kPadded * 128);
+  // This is a blocked transpose: walk k in blocks of 64 so each pass reads 64 contiguous values
+  // per row and writes inside one 16 KB block of the output (a naive row-at-a-time loop strides
+  // through the whole tile and is several times slower on multi-GB models).
+  const KB = 64;
+  for (let tile = 0; tile < colTiles; tile++) {
+    const n0 = tile * 128;
+    const nEnd = Math.min(N, n0 + 128);
+    const tileBase = tile * kPadded * 128;
+    for (let k0 = 0; k0 < K; k0 += KB) {
+      const kEnd = Math.min(K, k0 + KB);
+      for (let n = n0; n < nEnd; n++) {
+        const row = n * K;
+        let dst = tileBase + k0 * 128 + (n - n0);
+        for (let k = k0; k < kEnd; k++, dst += 128) out[dst] = f16[row + k]!;
+      }
+    }
+  }
+  return new Uint32Array(out.buffer);
+}
+
 /**
  * Repack a PyTorch Conv2D weight `[C_out, C_in, kH, kW]` (OIHW) into NHWC-friendly
  * `[C_out, kH, kW, C_in]` (OHWI) packed as f16x2 pairs in `Uint32Array`!

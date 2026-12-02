@@ -30,6 +30,7 @@ Always pair this with the `verification` and `browser-verification` skills.
 > *"Before we optimize, make sure it is actually working."*
 
 1. **Build the minimal end-to-end path** with real data/weights.
+   - When porting a published model, first build an oracle from the official implementation that dumps every intermediate activation, then test the port tap by tap. Parity failures localize immediately (e.g. reference conformers rounded to 1e-4 Å broke 2¹²-frequency Fourier features).
 2. **Verify against a ground-truth oracle**:
    - Numerical parity against CPU `f64` / reference math (`pnpm typecheck && pnpm test`, `VALIDATE_WITH_CPU=1`).
    - For generative/visual models, inspect actual outputs honestly — never sugarcoat blurry images or garbled text.
@@ -65,6 +66,9 @@ When output quality is off (blurry splats, high loss, incoherent text):
    - Eliminate host/sync overhead (single `GPUComputePassEncoder` per batch, 1 command encoder per step/token, GPU-side argmax reading back only 4 bytes, pooled `MAP_READ` and timestamp buffers).
 4. **Re-run tests + exact same hardware profiler** to verify exact before/after speedup and zero numerical/leak regressions.
 5. **Repeat** until hitting the roofline target.
+6. **Measure before building infrastructure, and revert what does not win.** In the folding engine a GPU-side sampler looked like an obvious win but per-step host round-trips measured 0.3 ms (4%), so it was not built; smaller GEMM tiles measured slower and were reverted. The real bottlenecks were found by measurement: K-loop depth in under-occupied GEMMs (fixed by split-K), and shader recompiles on every input-size change (fixed by reading row counts from a buffer).
+   A second pass on the same engine: storing GEMM weights in the order the kernel consumes them (one coalesced 16-byte load per thread per k, no shared-memory weight tile) was exact and 1.05–1.3× per step; native f16 loads measured no better, and f16 arithmetic was faster but 3–9% wrong, so both were dropped.
+7. **Check the algorithm, not only the kernels.** The largest fold speedup (500 → 8 sampler steps at equal accuracy) came from finding why the reference sampler was unstable at low step counts and testing one fix against ground-truth structures.
 
 ---
 

@@ -13,6 +13,14 @@ interface CliOpts {
   clicks: string[];
   selects: { selector: string; value: string }[];
   drags: { selector: string; dx: number; dy: number }[];
+  /** Page path (and query) appended to the auto-started Vite URL, e.g. `fold.html?preset=gb1`. */
+  page?: string;
+  viewport: { width: number; height: number };
+  fills: { selector: string; value: string }[];
+  /** After the actions, wait until `#metrics` text contains this substring. */
+  waitMetrics?: string;
+  /** Before any action, wait until each element's text contains the given substring. */
+  waitTexts: { selector: string; value: string }[];
 }
 
 function parseArgs(argv: string[]): CliOpts {
@@ -24,6 +32,9 @@ function parseArgs(argv: string[]): CliOpts {
     clicks: [],
     selects: [],
     drags: [],
+    viewport: { width: 900, height: 700 },
+    fills: [],
+    waitTexts: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -33,6 +44,20 @@ function parseArgs(argv: string[]): CliOpts {
     else if (a === "--wait-ms" && argv[i + 1]) opts.waitMs = Number(argv[++i]!);
     else if (a === "--timeout" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]!);
     else if (a === "--headed") opts.headed = true;
+    else if (a === "--page" && argv[i + 1]) opts.page = argv[++i]!;
+    else if (a === "--wait-metrics" && argv[i + 1]) opts.waitMetrics = argv[++i]!;
+    else if (a === "--viewport" && argv[i + 1]) {
+      const [w, h] = argv[++i]!.split("x").map(Number);
+      if (w && h) opts.viewport = { width: w, height: h };
+    } else if (a === "--wait-text" && argv[i + 1]) {
+      const raw = argv[++i]!;
+      const eq = raw.indexOf("=");
+      if (eq > 0) opts.waitTexts.push({ selector: raw.slice(0, eq), value: raw.slice(eq + 1) });
+    } else if (a === "--fill" && argv[i + 1]) {
+      const raw = argv[++i]!;
+      const eq = raw.indexOf("=");
+      if (eq > 0) opts.fills.push({ selector: raw.slice(0, eq), value: raw.slice(eq + 1) });
+    }
     else if (a === "--click" && argv[i + 1]) opts.clicks.push(argv[++i]!);
     else if (a === "--select" && argv[i + 1]) {
       const [selector, value] = argv[++i]!.split("=");
@@ -63,6 +88,7 @@ async function main() {
     if (!addr) throw new Error("Failed to resolve Vite dev server URL");
     targetUrl = addr;
   }
+  if (opts.page) targetUrl = new URL(opts.page, targetUrl.endsWith("/") ? targetUrl : `${targetUrl}/`).toString();
 
   // Launch Chromium with WebGPU enabled on macOS Metal / Linux Vulkan
   const browser = await chromium.launch({
@@ -78,7 +104,7 @@ async function main() {
   const errors: string[] = [];
 
   try {
-    const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+    const page = await browser.newPage({ viewport: opts.viewport });
 
     page.on("console", (msg) => {
       const entry = { type: msg.type(), text: msg.text() };
@@ -105,13 +131,33 @@ async function main() {
       timeout: opts.timeoutMs,
     });
 
+    for (const wt of opts.waitTexts) {
+      console.log(`Waiting for ${wt.selector} to contain "${wt.value}"...`);
+      await page.waitForFunction(
+        ({ selector, value }) => (document.querySelector(selector)?.textContent ?? "").includes(value),
+        wt,
+        { timeout: opts.timeoutMs },
+      );
+    }
     for (const sel of opts.selects) {
       console.log(`Selecting ${sel.selector} = ${sel.value}...`);
       await page.selectOption(sel.selector, sel.value);
     }
+    for (const fill of opts.fills) {
+      console.log(`Filling ${fill.selector} (${fill.value.length} chars)...`);
+      await page.fill(fill.selector, fill.value);
+    }
     for (const selector of opts.clicks) {
       console.log(`Clicking ${selector}...`);
       await page.click(selector);
+    }
+    if (opts.waitMetrics) {
+      console.log(`Waiting for #metrics to contain ${opts.waitMetrics}...`);
+      await page.waitForFunction(
+        (needle) => (document.getElementById("metrics")?.textContent ?? "").includes(needle),
+        opts.waitMetrics,
+        { timeout: opts.timeoutMs },
+      );
     }
 
     if (opts.waitMs > 0) {
