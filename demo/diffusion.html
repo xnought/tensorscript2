@@ -1,0 +1,679 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TensorScript v2 — WebGPU Live Diffusion &amp; Internals</title>
+    <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        --bg: #020403;
+        --bg-panel: #050a07;
+        --bg-inset: #030705;
+        --border: #17331e;
+        --border-strong: #275833;
+        --text: #c7ecd0;
+        --text-dim: #6f9e79;
+        --text-muted: #456b4d;
+        --green: #7ee787;
+        --green-bright: #a7f7ae;
+        --amber: #f0b45b;
+        --err: #ff6b6b;
+      }
+
+      * {
+        box-sizing: border-box;
+        border-radius: 0 !important;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.22) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.22) 1px, transparent 1px);
+        background-size: 24px 24px;
+        color: var(--text);
+        font-family: "Share Tech Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+
+      .shell {
+        max-width: 1520px;
+        margin: 0 auto;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        min-height: 100vh;
+      }
+
+      /* ── Boot Overlay ── */
+      #boot-screen {
+        position: fixed;
+        inset: 0;
+        z-index: 10000;
+        background-color: var(--bg);
+        background-image:
+          linear-gradient(to right, rgba(23, 51, 30, 0.24) 1px, transparent 1px),
+          linear-gradient(to bottom, rgba(23, 51, 30, 0.24) 1px, transparent 1px);
+        background-size: 24px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        opacity: 1;
+        transition: opacity 260ms ease, transform 260ms ease;
+      }
+      #boot-screen.boot-exit { opacity: 0; transform: scale(1.015); pointer-events: none; }
+      #boot-screen.boot-hidden { display: none; }
+
+      .boot-frame {
+        width: 100%;
+        max-width: 580px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+      }
+      .boot-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 14px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+      }
+      .boot-brand { display: flex; align-items: center; gap: 12px; }
+      .boot-logo { width: 38px; height: 38px; display: block; }
+      .boot-title {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 1;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+      .boot-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+      .boot-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+      .boot-step {
+        display: grid;
+        grid-template-columns: 28px 1fr auto;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 10px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        font-size: 11px;
+        color: var(--text-dim);
+      }
+      .boot-step.active { border-color: var(--border-strong); color: var(--text); }
+      .boot-step.done { border-color: var(--border); color: var(--green); }
+      .boot-step.error { border-color: var(--err); color: var(--err); }
+      .boot-bar-wrap {
+        height: 8px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border);
+        margin-top: 4px;
+        overflow: hidden;
+      }
+      .boot-bar-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--green);
+        transition: width 120ms linear;
+      }
+      .boot-status { font-size: 11px; color: var(--text-dim); display: flex; justify-content: space-between; }
+
+      /* ── Topbar ── */
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 12px;
+        background: var(--bg-panel);
+        border: 1px solid var(--border-strong);
+        flex-wrap: wrap;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .brand img { width: 32px; height: 32px; display: block; }
+      .brand-title {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 0.95;
+        color: var(--green);
+        letter-spacing: 0.04em;
+      }
+      .brand-sub { font-size: 10px; color: var(--text-dim); letter-spacing: 0.08em; }
+
+      .nav-links { display: flex; gap: 6px; align-items: center; }
+      .nav-link {
+        text-decoration: none;
+        padding: 5px 10px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+        background: var(--bg-inset);
+        font-size: 11px;
+        letter-spacing: 0.06em;
+      }
+      .nav-link:hover { border-color: var(--border-strong); color: var(--text); }
+      .nav-link.active { border-color: var(--green); color: var(--green); background: rgba(126, 231, 135, 0.07); }
+
+      .controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+      select, button, input[type="text"], input[type="number"] {
+        font-family: inherit;
+        font-size: 11px;
+        color: var(--text);
+        background: var(--bg-inset);
+        border: 1px solid var(--border-strong);
+        padding: 5px 8px;
+        outline: none;
+        appearance: none;
+      }
+      button { cursor: pointer; letter-spacing: 0.05em; }
+      button:hover:not(:disabled) { border-color: var(--green); color: var(--green); }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      button.primary {
+        background: rgba(126, 231, 135, 0.12);
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+      button.toggle-on {
+        background: rgba(126, 231, 135, 0.16);
+        border-color: var(--green);
+        color: var(--green-bright);
+      }
+
+      /* ── Main Grid ── */
+      .workspace {
+        display: grid;
+        grid-template-columns: minmax(460px, 540px) minmax(420px, 1fr);
+        gap: 10px;
+        align-items: start;
+      }
+
+      .card {
+        background: var(--bg-panel);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+      }
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 6px 10px;
+        background: var(--bg-inset);
+        border-bottom: 1px solid var(--border);
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        color: var(--green);
+      }
+      .card-head-meta { color: var(--text-dim); font-size: 10px; }
+
+      /* ── Left: Live 512×512 Canvas + Prompt + Token Cross-Attention ── */
+      .canvas-stage {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        background: #000;
+        border-bottom: 1px solid var(--border);
+        overflow: hidden;
+      }
+      #main-canvas,
+      #heatmap-canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      #heatmap-canvas {
+        pointer-events: none;
+        opacity: 0.72;
+        mix-blend-mode: screen;
+      }
+      .canvas-hud {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        right: 8px;
+        display: flex;
+        justify-content: space-between;
+        pointer-events: none;
+        font-size: 10px;
+      }
+      .hud-pill {
+        background: rgba(2, 4, 3, 0.84);
+        border: 1px solid var(--border-strong);
+        padding: 2px 6px;
+        color: var(--green);
+      }
+
+      .prompt-box {
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        border-bottom: 1px solid var(--border);
+      }
+      .prompt-row { display: flex; gap: 6px; }
+      #prompt-input { flex: 1; padding: 7px 9px; font-size: 12px; }
+
+      .presets { display: flex; gap: 5px; flex-wrap: wrap; }
+      .preset-btn {
+        font-size: 10px;
+        padding: 3px 7px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+      }
+
+      /* ── Token Cross-Attention Chips ── */
+      .token-section {
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .token-head {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10px;
+        color: var(--text-dim);
+        letter-spacing: 0.06em;
+      }
+      .token-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .tok-chip {
+        padding: 3px 6px;
+        font-size: 11px;
+        border: 1px solid var(--border);
+        background: var(--bg-inset);
+        color: var(--text);
+        cursor: pointer;
+      }
+      .tok-chip:hover { border-color: var(--amber); color: var(--amber); }
+      .tok-chip.active,
+      .tok-chip.active:hover {
+        border-color: var(--green-bright);
+        color: #020403;
+        background: var(--green);
+        font-weight: 700;
+      }
+
+      /* ── Denoising Trajectory Filmstrip ── */
+      .filmstrip {
+        padding: 8px 10px;
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 6px;
+      }
+      .step-thumb {
+        border: 1px solid var(--border);
+        background: var(--bg-inset);
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+      }
+      .step-thumb.active { border-color: var(--green); }
+      .step-thumb canvas { width: 100%; aspect-ratio: 1 / 1; display: block; background: #000; }
+      .step-thumb-meta {
+        padding: 3px 5px;
+        font-size: 9px;
+        color: var(--text-dim);
+        display: flex;
+        justify-content: space-between;
+      }
+
+      /* ── Right Column: Telemetry + Latent/Noise Internals + Kernel IR/WGSL ── */
+      .right-col { display: flex; flex-direction: column; gap: 10px; }
+
+      .meters {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        border-bottom: 1px solid var(--border);
+      }
+      .meter { padding: 8px 10px; border-right: 1px solid var(--border); }
+      .meter:last-child { border-right: none; }
+      .meter-label { font-size: 10px; color: var(--text-dim); letter-spacing: 0.06em; }
+      .meter-val {
+        font-family: "VT323", monospace;
+        font-size: 28px;
+        line-height: 1.05;
+        color: var(--green);
+      }
+
+      .stages-box {
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .stage-row {
+        display: grid;
+        grid-template-columns: 112px 1fr 68px;
+        align-items: center;
+        gap: 8px;
+        font-size: 10px;
+      }
+      .stage-name { color: var(--text-dim); }
+      .stage-track { height: 7px; background: var(--bg-inset); border: 1px solid var(--border); }
+      .stage-fill { height: 100%; width: 0%; background: var(--green); transition: width 120ms linear; }
+      .stage-ms { text-align: right; color: var(--text); }
+
+      /* ── Latent & Noise Inspector ── */
+      .internals-grid {
+        padding: 8px 10px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
+      .internal-pane {
+        border: 1px solid var(--border);
+        background: var(--bg-inset);
+        display: flex;
+        flex-direction: column;
+      }
+      .internal-pane canvas {
+        width: 100%;
+        aspect-ratio: 1 / 1;
+        image-rendering: pixelated;
+        display: block;
+        background: #000;
+      }
+      .internal-label {
+        padding: 4px 6px;
+        font-size: 10px;
+        color: var(--text-dim);
+        border-top: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+      }
+
+      /* ── Kernel IR / WGSL Inspector ── */
+      .view-toggle { display: flex; gap: 4px; }
+      .vtab {
+        padding: 2px 7px;
+        font-size: 10px;
+        border: 1px solid var(--border);
+        background: var(--bg-panel);
+        color: var(--text-dim);
+      }
+      .vtab.active {
+        border-color: var(--green);
+        color: var(--green-bright);
+        background: rgba(126, 231, 135, 0.12);
+      }
+      .kernel-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      .kernel-tab {
+        font-size: 10px;
+        padding: 3px 6px;
+        border: 1px solid var(--border);
+        color: var(--text-dim);
+      }
+      .kernel-tab.active {
+        border-color: var(--green);
+        color: var(--green-bright);
+        background: rgba(126, 231, 135, 0.1);
+      }
+      .opt-passes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-inset);
+      }
+      .pass-badge {
+        font-size: 9px;
+        padding: 2px 5px;
+        border: 1px solid var(--border-strong);
+        color: var(--green);
+      }
+      #wgsl-view {
+        margin: 0;
+        padding: 8px 10px;
+        background: var(--bg-inset);
+        color: var(--text);
+        font-size: 10.5px;
+        max-height: 220px;
+        overflow: auto;
+        white-space: pre;
+      }
+
+      @media (max-width: 1020px) {
+        .workspace { grid-template-columns: 1fr; }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Real Hardware Boot Overlay -->
+    <div id="boot-screen">
+      <div class="boot-frame">
+        <div class="boot-head">
+          <div class="boot-brand">
+            <img class="boot-logo" src="./logo.svg" alt="TensorScript v2" />
+            <div>
+              <div class="boot-title">TENSORSCRIPT_V2 // DIFFUSION</div>
+              <div class="boot-sub">SD-TURBO 512×512 WEBGPU ENGINE + LIVE INTERNALS</div>
+            </div>
+          </div>
+          <div id="boot-pct" style="font-family: VT323, monospace; font-size: 26px; color: var(--green)">0%</div>
+        </div>
+        <div class="boot-body">
+          <div class="boot-step active" id="bstep-0"><span>01</span><span>WEBGPU ADAPTER, SUBGROUPS &amp; TIMESTAMPS</span><span id="bstat-0">INIT</span></div>
+          <div class="boot-step" id="bstep-1"><span>02</span><span>STREAM OPENCLIP VIT-H + SD-TURBO UNET (FP16)</span><span id="bstat-1">WAIT</span></div>
+          <div class="boot-step" id="bstep-2"><span>03</span><span>STREAM TAESD REAL-TIME + AUTOENCODERKL VAE</span><span id="bstat-2">WAIT</span></div>
+          <div class="boot-step" id="bstep-3"><span>04</span><span>COMPILE KERNEL IR &amp; WARMUP GENERATION</span><span id="bstat-3">WAIT</span></div>
+          <div class="boot-bar-wrap"><div class="boot-bar-fill" id="boot-bar"></div></div>
+          <div class="boot-status">
+            <span id="boot-msg">INITIALIZING WEBGPU DEVICE...</span>
+            <span>SD-TURBO · 865M FP16</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img src="./logo.svg" alt="TensorScript v2" />
+          <div>
+            <div class="brand-title">TENSORSCRIPT_V2 // DIFFUSION</div>
+            <div class="brand-sub" id="adapter-sub">SD-TURBO 512×512 · 100% LOCAL WEBGPU · ZERO SERVER</div>
+          </div>
+        </div>
+
+        <nav class="nav-links">
+          <a class="nav-link" href="./index.html">3DGS TRAINER</a>
+          <a class="nav-link" href="./chat.html">MOE CHAT</a>
+          <a class="nav-link active" href="./diffusion.html">DIFFUSION</a>
+        </nav>
+
+        <div class="controls">
+          <select id="steps-select" aria-label="Steps">
+            <option value="1">1 STEP (LIVE)</option>
+            <option value="2" selected>2 STEPS (BALANCED)</option>
+            <option value="4">4 STEPS (CRISP)</option>
+          </select>
+          <select id="decoder-select" aria-label="Decoder">
+            <option value="taesd" selected>TAESD (FAST 70ms)</option>
+            <option value="vae">FULL VAE (CRISP)</option>
+          </select>
+          <input id="seed-input" type="number" value="42" style="width: 72px" aria-label="Seed" />
+          <button id="btn-rand-seed" type="button">SEED</button>
+          <button id="btn-live" type="button" class="toggle-on">LIVE TYPE: ON</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- Left: Live Image + Cross-Attention Overlay + Prompt + Filmstrip -->
+        <section class="card">
+          <div class="card-head">
+            <span>GENERATED OUTPUT (512×512)</span>
+            <span class="card-head-meta" id="output-meta">SD-TURBO · EULER TRAILING · CFG=1.0</span>
+          </div>
+          <div class="canvas-stage">
+            <canvas id="main-canvas" width="512" height="512"></canvas>
+            <canvas id="heatmap-canvas" width="512" height="512"></canvas>
+            <div class="canvas-hud">
+              <span class="hud-pill" id="hud-step">STEP 0/0</span>
+              <span class="hud-pill" id="hud-overlay">OVERLAY: NONE (CLICK TOKEN)</span>
+            </div>
+          </div>
+
+          <form class="prompt-box" id="prompt-form">
+            <div class="prompt-row">
+              <input
+                id="prompt-input"
+                type="text"
+                value="a cinematic photo of a red fox sitting in a snowy pine forest, golden hour sunlight, 8k"
+                placeholder="Describe any photorealistic scene..."
+                autocomplete="off"
+              />
+              <button type="submit" class="primary" id="btn-gen">GENERATE</button>
+            </div>
+            <div class="presets">
+              <button type="button" class="preset-btn" data-prompt="a cinematic photo of a red fox sitting in a snowy pine forest, golden hour sunlight, 8k">RED FOX</button>
+              <button type="button" class="preset-btn" data-prompt="a photorealistic astronaut riding a horse on mars, dusty red canyon, dramatic sunlight, 35mm">ASTRONAUT MARS</button>
+              <button type="button" class="preset-btn" data-prompt="neon-lit rainy cyberpunk street in tokyo at night, wet asphalt reflections, cinematic 35mm">CYBERPUNK TOKYO</button>
+              <button type="button" class="preset-btn" data-prompt="macro studio photography of fresh espresso pouring into a glass cup, crema swirl, warm lighting">ESPRESSO MACRO</button>
+            </div>
+          </form>
+
+          <div class="token-section">
+            <div class="token-head">
+              <span>LIVE UNET CROSS-ATTENTION TOKENS (HOVER OR CLICK TO INSPECT)</span>
+              <button type="button" id="btn-clear-hm" style="padding: 1px 6px; font-size: 9px">CLEAR</button>
+            </div>
+            <div class="token-chips" id="token-chips"></div>
+          </div>
+
+          <div class="card-head" style="border-top: 1px solid var(--border)">
+            <span>DENOISING TRAJECTORY (CLICK STEP TO INSPECT)</span>
+            <span class="card-head-meta" id="traj-meta">EULER DISCRETE</span>
+          </div>
+          <div class="filmstrip" id="filmstrip"></div>
+        </section>
+
+        <!-- Right: Telemetry + Latent/Noise/Attention Internals + Kernel IR/WGSL -->
+        <section class="right-col">
+          <div class="card">
+            <div class="card-head">
+              <span>GPU DIFFUSION TELEMETRY</span>
+              <span class="card-head-meta" id="gpu-ts-badge">TIMESTAMP QUERY: CHECKING</span>
+            </div>
+            <div class="meters">
+              <div class="meter">
+                <div class="meter-label">TOTAL MS</div>
+                <div class="meter-val" id="m-total">0</div>
+              </div>
+              <div class="meter">
+                <div class="meter-label">UNET / STEP</div>
+                <div class="meter-val" id="m-unet">0</div>
+              </div>
+              <div class="meter">
+                <div class="meter-label">DECODE MS</div>
+                <div class="meter-val" id="m-decode">0</div>
+              </div>
+              <div class="meter">
+                <div class="meter-label">VRAM GIB</div>
+                <div class="meter-val" id="m-vram">0.00</div>
+              </div>
+            </div>
+
+            <div class="stages-box">
+              <div class="stage-row">
+                <span class="stage-name">CLIP TEXT ENC</span>
+                <div class="stage-track"><div class="stage-fill" id="st-clip-bar"></div></div>
+                <span class="stage-ms" id="st-clip-ms">0.0 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name">UNET CONV 3×3</span>
+                <div class="stage-track"><div class="stage-fill" id="st-conv-bar"></div></div>
+                <span class="stage-ms" id="st-conv-ms">0.0 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name">UNET LINEAR</span>
+                <div class="stage-track"><div class="stage-fill" id="st-lin-bar"></div></div>
+                <span class="stage-ms" id="st-lin-ms">0.0 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name">UNET SELF-ATTN</span>
+                <div class="stage-track"><div class="stage-fill" id="st-sa-bar"></div></div>
+                <span class="stage-ms" id="st-sa-ms">0.0 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name">UNET CROSS-ATTN</span>
+                <div class="stage-track"><div class="stage-fill" id="st-ca-bar"></div></div>
+                <span class="stage-ms" id="st-ca-ms">0.0 ms</span>
+              </div>
+              <div class="stage-row">
+                <span class="stage-name" id="st-dec-label">TAESD DECODE</span>
+                <div class="stage-track"><div class="stage-fill" id="st-dec-bar"></div></div>
+                <span class="stage-ms" id="st-dec-ms">0.0 ms</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span>LIVE LATENT SPACE &amp; CROSS-ATTENTION INTERNALS</span>
+              <span class="card-head-meta">64×64×4 LATENT · 16×16 CROSS-ATTN</span>
+            </div>
+            <div class="internals-grid">
+              <div class="internal-pane">
+                <canvas id="latent-canvas" width="64" height="64"></canvas>
+                <div class="internal-label"><span>LATENT x₀ (4CH→RGB)</span><span>64×64</span></div>
+              </div>
+              <div class="internal-pane">
+                <canvas id="noise-canvas" width="64" height="64"></canvas>
+                <div class="internal-label"><span>PRED NOISE ε_θ</span><span>64×64</span></div>
+              </div>
+              <div class="internal-pane">
+                <canvas id="attn-canvas" width="64" height="64"></canvas>
+                <div class="internal-label"><span id="attn-tok-label">CROSS-ATTN MAP</span><span>16×16</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span>COMPILED IR &amp; WGSL KERNELS</span>
+              <div style="display: flex; align-items: center; gap: 8px">
+                <span class="card-head-meta" id="kernel-count">0 SHADERS</span>
+                <div class="view-toggle">
+                  <button type="button" class="vtab active" id="vtab-ir">KERNEL IR</button>
+                  <button type="button" class="vtab" id="vtab-wgsl">WGSL</button>
+                </div>
+              </div>
+            </div>
+            <div class="kernel-tabs" id="kernel-tabs"></div>
+            <div class="opt-passes" id="k-opt-passes"></div>
+            <pre id="wgsl-view"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./diffusion.ts"></script>
+  </body>
+</html>

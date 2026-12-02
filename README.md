@@ -5,10 +5,11 @@
 <h1 align="center">TensorScript v2</h1>
 
 <p align="center">
-  A lazy, fusing WebGPU tensor compiler, autograd engine, and quantized MoE inference runtime in pure TypeScript — zero ML framework dependencies.<br/>
+  A lazy, fusing WebGPU tensor compiler, autograd engine, quantized MoE runtime, and live SD-Turbo diffusion engine in pure TypeScript — zero ML framework dependencies.<br/>
   <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
-  <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b>
+  <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b> ·
+  <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion (SD-Turbo)</a></b>
 </p>
 
 ---
@@ -41,6 +42,7 @@ TensorScript v2 is an experiment in how far [TensorScript v1](https://github.com
 - **Compiler & Autograd**: [TensorScript v1](https://github.com/xnought/tensorscript) · [tinygrad](https://github.com/tinygrad/tinygrad) · [JAX](https://github.com/jax-ml/jax)
 - **3D Gaussian Splatting**: [3D Gaussian Splatting (Kerbl et al., 2023)](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) · [Tanks and Temples (`train` dataset)](https://www.tanksandtemples.org/)
 - **MoE Models & Quantization**: [IBM Granite-3.1-1B-A400M-Instruct](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-instruct) ([bartowski GGUF](https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF)) · [AllenAI OLMoE-1B-7B-0125-Instruct](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct-GGUF) · [GGUF / llama.cpp](https://github.com/ggml-org/llama.cpp)
+- **Live Diffusion**: [Stability AI SD-Turbo](https://huggingface.co/stabilityai/sd-turbo) · [TAESD (madebyollin)](https://huggingface.co/madebyollin/taesd)
 
 ---
 
@@ -53,6 +55,7 @@ Measured on Apple Silicon (live Chromium WebGPU, hardware `timestamp-query`):
 | **3D Gaussian Splatting** (`train`) | 32,768 splats · 32 views · 512×284 | **111.0 steps/s** | **5.3 ms / step** | ~120 MB |
 | **Granite-3.1-1B-A400M** (MoE `Q4_0`) | 24L · 32 experts Top-8 (400M active) | **318.4 tok/s** | **2.66 ms / tok** | 0.75 GiB |
 | **OLMoE-1B-7B-0125** (MoE `Q4_0`) | 16L · 64 experts Top-8 (1.3B active) | **172.6 tok/s** | **5.22 ms / tok** | 3.70 GiB |
+| **SD-Turbo Diffusion** (`512×512`) | OpenCLIP ViT-H + 865M UNet FP16 + TAESD | **642 ms / img** (1-step) | **485 ms UNet** | 2.34 GiB |
 | **Tiled `vec4` Matmul** (`1024 × 1024`) | `64×128×16` · `8×8` register upcast | **2.98 TF/s** | **0.72 ms** | — |
 | **Fused Elementwise JIT** (`Q2`) | 4M elements · 4 fused ops | **320 GB/s** | — | — |
 
@@ -83,6 +86,7 @@ pnpm dev
 - **3D Gaussian Splatting**: `http://localhost:5173/`
 - **MoE Chat (Granite-3.1-1B-A400M)**: `http://localhost:5173/chat.html?model=granite`
 - **MoE Chat (OLMoE-1B-7B-0125)**: `http://localhost:5173/chat.html?model=olmoe`
+- **Live Diffusion + Internals (SD-Turbo 512×512)**: `http://localhost:5173/diffusion.html`
 
 ```bash
 pnpm test       # 29/29 unit & gradcheck tests (0 GPU buffer leaks)

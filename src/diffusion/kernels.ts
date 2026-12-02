@@ -1,0 +1,903 @@
+/**
+ * High-throughput WebGPU Diffusion kernels for SD-Turbo (OpenCLIP ViT-H + UNet2D + AutoencoderKL + TAESD).
+ *
+ * All spatial tensors use NHWC layout (`[H, W, C]`, channels contiguous) so Conv2D, Linear,
+ * GroupNorm, LayerNorm, Self-Attention, Cross-Attention, and GEGLU compose with ZERO transposes.
+ * All Linear and Conv2D weights stay f16-packed (`array<u32>` decoded via `unpack2x16float`).
+ * Every kernel is wrapped as `CompiledKernelIR` for the live Mission Control IR/WGSL inspector.
+ */
+import type { CompiledKernelIR, KPassName } from "../ir/kernelIr.js";
+import { wrapCustomIR } from "../llm/kernels.js";
+
+const UNPACK_F16_HELPER = `
+fn unpackF16At(packed: u32, idx: u32) -> f32 {
+  let pair = unpack2x16float(packed);
+  return select(pair.x, pair.y, (idx & 1u) != 0u);
+}
+fn geluExact(x: f32) -> f32 {
+  // Fast accurate tanh approximation (max error < 1.5e-4, standard in OpenCLIP & diffusers)
+  let c = 0.7978845608 * (x + 0.044715 * x * x * x);
+  return 0.5 * x * (1.0 + tanh(clamp(c, -10.0, 10.0)));
+}
+fn silu(x: f32) -> f32 {
+  return select(0.0, x / (1.0 + exp(-max(x, -40.0))), x > -40.0);
+}`;
+
+export type LinearAct = "none" | "silu" | "gelu" | "quick_gelu" | "add_residual";
+
+/**
+ * Tiled Shared-Memory GEMM with f16-packed weights (`vec4<f32>` `8×8` register upcast!):
+ *   Y[m, n] = X[m, :] @ W[n, :]^T (+ bias[n])
+ * Tile: 64×128×16 (`@workgroup_size(16, 8)`, 128 threads, `8×2` `vec4<f32>` accumulators = 64 outputs/thread).
+ */
+export function compileF16LinearIR(
+  M: number,
+  K: number,
+  N: number,
+  hasBias: boolean,
+  act: LinearAct = "none",
+): CompiledKernelIR {
+  const kPairs = Math.ceil(K / 2);
+  const biasBinding = hasBias
+    ? `@group(0) @binding(3) var<storage, read> bias: array<f32>;`
+    : ``;
+  const biasExpr = (gnExpr: string) => (hasBias ? ` + bias[${gnExpr}]` : ``);
+  const storeStmt = (gmExpr: string, gnExpr: string, valExpr: string) => {
+    if (act === "silu") return `outY[${gmExpr} * ${N}u + ${gnExpr}] = silu(${valExpr});`;
+    if (act === "gelu") return `outY[${gmExpr} * ${N}u + ${gnExpr}] = geluExact(${valExpr});`;
+    if (act === "quick_gelu")
+      return `outY[${gmExpr} * ${N}u + ${gnExpr}] = (${valExpr}) / (1.0 + exp(-clamp(1.702 * (${valExpr}), -40.0, 40.0)));`;
+    if (act === "add_residual") return `outY[${gmExpr} * ${N}u + ${gnExpr}] += ${valExpr};`;
+    return `outY[${gmExpr} * ${N}u + ${gnExpr}] = ${valExpr};`;
+  };
+
+  // Tile: BM=64, BN=128, BK=16, wgX=16, wgY=8 (128 threads)
+  // tileA: transposed [BK=16][BM+4=68] f32 (4,352 bytes)
+  // tileB: [BK=16][BN/4+1=33] vec4<f32> (8,448 bytes) -> total 12,800 bytes (<16KB limit!)
+  const accDecls: string[] = [];
+  for (let tm = 0; tm < 8; tm++) {
+    accDecls.push(`  var acc_${tm}_0: vec4<f32> = vec4<f32>(0.0); var acc_${tm}_1: vec4<f32> = vec4<f32>(0.0);`);
+  }
+  const fmaLines: string[] = [];
+  for (let tm = 0; tm < 8; tm++) {
+    fmaLines.push(`      let a_${tm}: f32 = tileA[kk * 68u + lid.y * 8u + ${tm}u];`);
+  }
+  fmaLines.push(`      let b_0: vec4<f32> = tileB[kk * 33u + lid.x * 2u];`);
+  fmaLines.push(`      let b_1: vec4<f32> = tileB[kk * 33u + lid.x * 2u + 1u];`);
+  for (let tm = 0; tm < 8; tm++) {
+    fmaLines.push(`      acc_${tm}_0 = fma(vec4<f32>(a_${tm}), b_0, acc_${tm}_0);`);
+    fmaLines.push(`      acc_${tm}_1 = fma(vec4<f32>(a_${tm}), b_1, acc_${tm}_1);`);
+  }
+
+  const comps = ["x", "y", "z", "w"] as const;
+  const storeLines: string[] = [];
+  for (let tm = 0; tm < 8; tm++) {
+    storeLines.push(`  { let gm: u32 = wgRow + lid.y * 8u + ${tm}u;`);
+    storeLines.push(`    if (gm < ${M}u) {`);
+    for (let t4 = 0; t4 < 2; t4++) {
+      storeLines.push(`      let gnBase_${t4}: u32 = wgCol + (lid.x * 2u + ${t4}u) * 4u;`);
+      for (let q = 0; q < 4; q++) {
+        const gn = `(gnBase_${t4} + ${q}u)`;
+        storeLines.push(
+          `      if (${gn} < ${N}u) { let val: f32 = acc_${tm}_${t4}.${comps[q]}${biasExpr(gn)}; ${storeStmt("gm", gn, "val")} }`,
+        );
+      }
+    }
+    storeLines.push(`    } }`);
+  }
+
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+@group(0) @binding(2) var<storage, read> weightF16: array<u32>;
+${biasBinding}
+
+var<workgroup> tileA: array<f32, 1088>;      // 16 * 68
+var<workgroup> tileB: array<vec4<f32>, 528>; // 16 * 33
+${UNPACK_F16_HELPER}
+
+@compute @workgroup_size(16, 8)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let wgRow: u32 = wg_id.y * 64u;
+  let wgCol: u32 = wg_id.x * 128u;
+  let tid: u32 = lid.y * 16u + lid.x;
+${accDecls.join("\n")}
+
+  for (var kt: u32 = 0u; kt < ${K}u; kt += 16u) {
+    // Cooperative load tileA [16 x 64] transposed from inX[M, K] (8 floats/thread)
+    for (var i: u32 = tid; i < 1024u; i += 128u) {
+      let r: u32 = i >> 4u;
+      let c: u32 = i & 15u;
+      let gm: u32 = wgRow + r;
+      let gk: u32 = kt + c;
+      var v: f32 = 0.0;
+      if (gm < ${M}u && gk < ${K}u) { v = inX[gm * ${K}u + gk]; }
+      tileA[c * 68u + r] = v;
+    }
+    // Cooperative load tileB [16 x 32 vec4] from f16x2 weightF16[N, K/2]
+    // 128 threads load 32 n-groups * 8 k-pairs = 256 pairs of (4 n x 2 k) -> 2 iters/thread!
+    for (var i: u32 = tid; i < 256u; i += 128u) {
+      let n4: u32 = i >> 3u;     // 0..31 (4 consecutive output rows)
+      let kp: u32 = i & 7u;      // 0..7 (2 consecutive k cols)
+      let gn0: u32 = wgCol + n4 * 4u;
+      let gk0: u32 = kt + kp * 2u;
+      let kIdx: u32 = gk0 >> 1u;
+      var v0 = vec2<f32>(0.0); var v1 = vec2<f32>(0.0);
+      var v2 = vec2<f32>(0.0); var v3 = vec2<f32>(0.0);
+      if (kIdx < ${kPairs}u) {
+        if (gn0 + 0u < ${N}u) { v0 = unpack2x16float(weightF16[(gn0 + 0u) * ${kPairs}u + kIdx]); }
+        if (gn0 + 1u < ${N}u) { v1 = unpack2x16float(weightF16[(gn0 + 1u) * ${kPairs}u + kIdx]); }
+        if (gn0 + 2u < ${N}u) { v2 = unpack2x16float(weightF16[(gn0 + 2u) * ${kPairs}u + kIdx]); }
+        if (gn0 + 3u < ${N}u) { v3 = unpack2x16float(weightF16[(gn0 + 3u) * ${kPairs}u + kIdx]); }
+        if (gk0 + 1u >= ${K}u) { v0.y = 0.0; v1.y = 0.0; v2.y = 0.0; v3.y = 0.0; }
+      }
+      tileB[(kp * 2u) * 33u + n4] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+      tileB[(kp * 2u + 1u) * 33u + n4] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+    }
+    workgroupBarrier();
+
+    for (var kk: u32 = 0u; kk < 16u; kk++) {
+${fmaLines.join("\n")}
+    }
+    workgroupBarrier();
+  }
+${storeLines.join("\n")}
+}`;
+  const passes: KPassName[] = ["PACK_F16_WEIGHTS", "VECTORIZE_VEC4", "REGISTER_BLOCK_2ROWS"];
+  if (act === "add_residual") passes.push("FUSE_RESIDUAL_ADD");
+  return wrapCustomIR(`F16_LINEAR_${act.toUpperCase()}`, [16, 8, 1], wgsl, passes, [
+    `GEMM.f16x2.vec4 out[${M}, ${N}] = X[${M}, ${K}] @ W_f16[${N}, ${K}]^T`,
+    `UPCAST TILE 64x128x16 (8x8 vec4 reg tile, bank-pad), bias=${hasBias}, act=${act}`,
+  ]);
+}
+
+/**
+ * Fused GEGLU activation over packed `[M, 2*D]` projection output:
+ *   out[m, d] = x[m, d] * gelu(x[m, d + D])
+ */
+export function compileGeGluIR(M: number, D: number): CompiledKernelIR {
+  const total = M * D;
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+${UNPACK_F16_HELPER}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx: u32 = gid.x;
+  if (idx >= ${total}u) { return; }
+  let m: u32 = idx / ${D}u;
+  let d: u32 = idx % ${D}u;
+  let base: u32 = m * ${2 * D}u;
+  let a: f32 = inX[base + d];
+  let g: f32 = inX[base + ${D}u + d];
+  outY[idx] = a * geluExact(g);
+}`;
+  return wrapCustomIR("FUSED_GEGLU", [256, 1, 1], wgsl, ["FUSE_GEGLU"], [
+    `GEGLU out[${M}, ${D}] = X[:, 0:${D}] * gelu(X[:, ${D}:${2 * D}])`,
+  ]);
+}
+
+/**
+ * Implicit-GEMM Tiled 3×3 Conv2D in NHWC layout with f16-packed OHWI weights (`vec4<f32>` `8×8` upcast!):
+ *   Input:  `inX` [H, W, C_in]
+ *   Weight: `weightF16` [C_out, ceil(9*C_in/2)] (OHWI f16x2 packed)
+ *   Bias:   `bias` [C_out] (optional)
+ *   Skip:   `skipIn` [H_out, W_out, C_out] (optional, for fused residual + ReLU in TAESD/ResNet!)
+ *   Output: `outY` [H_out, W_out, C_out]
+ *
+ * Tile: 64 spatial pixels × 128 output channels × 16 K (`@workgroup_size(16, 8)`, `8×2` `vec4<f32>` reg tile).
+ */
+export function compileF16Conv2d3x3IR(
+  H: number,
+  W: number,
+  cIn: number,
+  cOut: number,
+  stride = 1,
+  hasBias = true,
+  reluOut = false,
+  hasSkip = false,
+): CompiledKernelIR {
+  const hOut = stride === 1 ? H : Math.floor((H + 1) / 2);
+  const wOut = stride === 1 ? W : Math.floor((W + 1) / 2);
+  const M = hOut * wOut;
+  const K = 9 * cIn;
+  const kPairs = Math.ceil(K / 2);
+
+  let nextBind = 3;
+  const biasBind = hasBias
+    ? `@group(0) @binding(${nextBind++}) var<storage, read> bias: array<f32>;`
+    : ``;
+  const skipBind = hasSkip
+    ? `@group(0) @binding(${nextBind++}) var<storage, read> skipIn: array<f32>;`
+    : ``;
+
+  const biasExpr = (gn: string) => (hasBias ? ` + bias[${gn}]` : ``);
+  const skipExpr = (gm: string, gn: string) => (hasSkip ? ` + skipIn[${gm} * ${cOut}u + ${gn}]` : ``);
+  const actExpr = (v: string) => (reluOut ? `max(${v}, 0.0)` : v);
+
+  const accDecls: string[] = [];
+  for (let tm = 0; tm < 8; tm++) {
+    accDecls.push(`  var acc_${tm}_0: vec4<f32> = vec4<f32>(0.0); var acc_${tm}_1: vec4<f32> = vec4<f32>(0.0);`);
+  }
+  const fmaLines: string[] = [];
+  for (let tm = 0; tm < 8; tm++) {
+    fmaLines.push(`      let a_${tm}: f32 = tileA[kk * 68u + lid.y * 8u + ${tm}u];`);
+  }
+  fmaLines.push(`      let b_0: vec4<f32> = tileB[kk * 33u + lid.x * 2u];`);
+  fmaLines.push(`      let b_1: vec4<f32> = tileB[kk * 33u + lid.x * 2u + 1u];`);
+  for (let tm = 0; tm < 8; tm++) {
+    fmaLines.push(`      acc_${tm}_0 = fma(vec4<f32>(a_${tm}), b_0, acc_${tm}_0);`);
+    fmaLines.push(`      acc_${tm}_1 = fma(vec4<f32>(a_${tm}), b_1, acc_${tm}_1);`);
+  }
+
+  const comps = ["x", "y", "z", "w"] as const;
+  const storeLines: string[] = [];
+  for (let tm = 0; tm < 8; tm++) {
+    storeLines.push(`  { let gm: u32 = wgRow + lid.y * 8u + ${tm}u;`);
+    storeLines.push(`    if (gm < ${M}u) {`);
+    for (let t4 = 0; t4 < 2; t4++) {
+      storeLines.push(`      let gnBase_${t4}: u32 = wgCol + (lid.x * 2u + ${t4}u) * 4u;`);
+      for (let q = 0; q < 4; q++) {
+        const gn = `(gnBase_${t4} + ${q}u)`;
+        storeLines.push(
+          `      if (${gn} < ${cOut}u) { let val: f32 = acc_${tm}_${t4}.${comps[q]}${biasExpr(gn)}${skipExpr("gm", gn)}; outY[gm * ${cOut}u + ${gn}] = ${actExpr("val")}; }`,
+        );
+      }
+    }
+    storeLines.push(`    } }`);
+  }
+
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+@group(0) @binding(2) var<storage, read> weightF16: array<u32>;
+${biasBind}
+${skipBind}
+
+var<workgroup> tileA: array<f32, 1088>;      // 16 * 68
+var<workgroup> tileB: array<vec4<f32>, 528>; // 16 * 33
+
+@compute @workgroup_size(16, 8)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let wgRow: u32 = wg_id.y * 64u;
+  let wgCol: u32 = wg_id.x * 128u;
+  let tid: u32 = lid.y * 16u + lid.x;
+${accDecls.join("\n")}
+
+  for (var kt: u32 = 0u; kt < ${K}u; kt += 16u) {
+    // Cooperative implicit-im2col load tileA [16 x 64] transposed
+    for (var i: u32 = tid; i < 1024u; i += 128u) {
+      let r: u32 = i >> 4u;
+      let c: u32 = i & 15u;
+      let gm: u32 = wgRow + r;
+      let gk: u32 = kt + c;
+      var v: f32 = 0.0;
+      if (gm < ${M}u && gk < ${K}u) {
+        let oy: i32 = i32(gm / ${wOut}u);
+        let ox: i32 = i32(gm % ${wOut}u);
+        let kPos: u32 = gk / ${cIn}u;
+        let ci: u32 = gk % ${cIn}u;
+        let ky: i32 = i32(kPos / 3u);
+        let kx: i32 = i32(kPos % 3u);
+        let iy: i32 = oy * ${stride} + ky - 1;
+        let ix: i32 = ox * ${stride} + kx - 1;
+        if (iy >= 0 && iy < ${H} && ix >= 0 && ix < ${W}) {
+          v = inX[(u32(iy) * ${W}u + u32(ix)) * ${cIn}u + ci];
+        }
+      }
+      tileA[c * 68u + r] = v;
+    }
+
+    // Cooperative load tileB [16 x 32 vec4] from f16x2 packed OHWI weights
+    for (var i: u32 = tid; i < 256u; i += 128u) {
+      let n4: u32 = i >> 3u;
+      let kp: u32 = i & 7u;
+      let gn0: u32 = wgCol + n4 * 4u;
+      let gk0: u32 = kt + kp * 2u;
+      let kIdx: u32 = gk0 >> 1u;
+      var v0 = vec2<f32>(0.0); var v1 = vec2<f32>(0.0);
+      var v2 = vec2<f32>(0.0); var v3 = vec2<f32>(0.0);
+      if (kIdx < ${kPairs}u) {
+        if (gn0 + 0u < ${cOut}u) { v0 = unpack2x16float(weightF16[(gn0 + 0u) * ${kPairs}u + kIdx]); }
+        if (gn0 + 1u < ${cOut}u) { v1 = unpack2x16float(weightF16[(gn0 + 1u) * ${kPairs}u + kIdx]); }
+        if (gn0 + 2u < ${cOut}u) { v2 = unpack2x16float(weightF16[(gn0 + 2u) * ${kPairs}u + kIdx]); }
+        if (gn0 + 3u < ${cOut}u) { v3 = unpack2x16float(weightF16[(gn0 + 3u) * ${kPairs}u + kIdx]); }
+        if (gk0 + 1u >= ${K}u) { v0.y = 0.0; v1.y = 0.0; v2.y = 0.0; v3.y = 0.0; }
+      }
+      tileB[(kp * 2u) * 33u + n4] = vec4<f32>(v0.x, v1.x, v2.x, v3.x);
+      tileB[(kp * 2u + 1u) * 33u + n4] = vec4<f32>(v0.y, v1.y, v2.y, v3.y);
+    }
+    workgroupBarrier();
+
+    for (var kk: u32 = 0u; kk < 16u; kk++) {
+${fmaLines.join("\n")}
+    }
+    workgroupBarrier();
+  }
+${storeLines.join("\n")}
+}`;
+  const passes: KPassName[] = ["IMPLICIT_GEMM_CONV2D", "PACK_F16_WEIGHTS", "VECTORIZE_VEC4", "REGISTER_BLOCK_2ROWS"];
+  if (hasSkip) passes.push("FUSE_RESIDUAL_ADD");
+  return wrapCustomIR(`CONV2D_3X3_S${stride}`, [16, 8, 1], wgsl, passes, [
+    `IMPLICIT_GEMM.vec4 CONV2D [${H}x${W}x${cIn}] -> [${hOut}x${wOut}x${cOut}] (k=3, s=${stride}, p=1)`,
+    `UPCAST TILE 64x128x16 OHWI f16x2, bias=${hasBias}, skip=${hasSkip}, relu=${reluOut}`,
+  ]);
+}
+
+/**
+ * Fused NHWC GroupNorm(numGroups=32) + optional SiLU activation!
+ * Dispatch: [numGroups, 1, 1], @workgroup_size(256).
+ */
+export function compileGroupNormIR(
+  HW: number,
+  C: number,
+  numGroups = 32,
+  eps = 1e-5,
+  applySilu = false,
+): CompiledKernelIR {
+  const cPerG = C / numGroups;
+  const elemsPerG = HW * cPerG;
+  const outExpr = applySilu ? `silu(y)` : `y`;
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+
+var<workgroup> smemSum: array<f32, 256>;
+var<workgroup> smemSq: array<f32, 256>;
+${UNPACK_F16_HELPER}
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let g: u32 = wg_id.x;
+  let tid: u32 = lid.x;
+  let cStart: u32 = g * ${cPerG}u;
+
+  var s1: f32 = 0.0;
+  var s2: f32 = 0.0;
+  for (var i: u32 = tid; i < ${elemsPerG}u; i += 256u) {
+    let p: u32 = i / ${cPerG}u;
+    let cLoc: u32 = i % ${cPerG}u;
+    let v: f32 = inX[p * ${C}u + cStart + cLoc];
+    s1 += v;
+    s2 += v * v;
+  }
+  smemSum[tid] = s1;
+  smemSq[tid] = s2;
+  workgroupBarrier();
+  for (var st: u32 = 128u; st > 0u; st >>= 1u) {
+    if (tid < st) {
+      smemSum[tid] += smemSum[tid + st];
+      smemSq[tid] += smemSq[tid + st];
+    }
+    workgroupBarrier();
+  }
+  let mean: f32 = smemSum[0] / ${elemsPerG}.0;
+  let variance: f32 = max(smemSq[0] / ${elemsPerG}.0 - mean * mean, 0.0);
+  let invStd: f32 = inverseSqrt(variance + ${eps});
+
+  for (var i: u32 = tid; i < ${elemsPerG}u; i += 256u) {
+    let p: u32 = i / ${cPerG}u;
+    let cLoc: u32 = i % ${cPerG}u;
+    let ch: u32 = cStart + cLoc;
+    let idx: u32 = p * ${C}u + ch;
+    let y: f32 = (inX[idx] - mean) * invStd * weight[ch] + bias[ch];
+    outY[idx] = ${outExpr};
+  }
+}`;
+  const passes: KPassName[] = applySilu
+    ? ["FUSE_GROUPNORM_SILU", "PARALLEL_TREE_REDUCE"]
+    : ["PARALLEL_TREE_REDUCE"];
+  return wrapCustomIR(applySilu ? "GROUPNORM_SILU" : "GROUPNORM", [256, 1, 1], wgsl, passes, [
+    `GROUPNORM(G=${numGroups}) [${HW}, ${C}] eps=${eps}, silu=${applySilu}`,
+  ]);
+}
+
+/**
+ * Vectorized LayerNorm over last axis `[M, C]`.
+ * Dispatch: [M, 1, 1], @workgroup_size(256).
+ */
+export function compileLayerNormIR(M: number, C: number, eps = 1e-5): CompiledKernelIR {
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+
+var<workgroup> smemSum: array<f32, 256>;
+var<workgroup> smemSq: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let row: u32 = wg_id.x;
+  if (row >= ${M}u) { return; }
+  let tid: u32 = lid.x;
+  let base: u32 = row * ${C}u;
+
+  var s1: f32 = 0.0;
+  var s2: f32 = 0.0;
+  for (var c: u32 = tid; c < ${C}u; c += 256u) {
+    let v: f32 = inX[base + c];
+    s1 += v;
+    s2 += v * v;
+  }
+  smemSum[tid] = s1;
+  smemSq[tid] = s2;
+  workgroupBarrier();
+  for (var st: u32 = 128u; st > 0u; st >>= 1u) {
+    if (tid < st) {
+      smemSum[tid] += smemSum[tid + st];
+      smemSq[tid] += smemSq[tid + st];
+    }
+    workgroupBarrier();
+  }
+  let mean: f32 = smemSum[0] / ${C}.0;
+  let variance: f32 = max(smemSq[0] / ${C}.0 - mean * mean, 0.0);
+  let invStd: f32 = inverseSqrt(variance + ${eps});
+
+  for (var c: u32 = tid; c < ${C}u; c += 256u) {
+    outY[base + c] = (inX[base + c] - mean) * invStd * weight[c] + bias[c];
+  }
+}`;
+  return wrapCustomIR("LAYERNORM", [256, 1, 1], wgsl, ["PARALLEL_TREE_REDUCE"], [
+    `LAYERNORM [${M}, ${C}] eps=${eps}`,
+  ]);
+}
+
+/**
+ * Online FlashAttention-style Multi-Head Attention (Self-Attn, Causal CLIP Attn, Cross-Attn)!
+ * - `Q: [M_q, D]`, `K: [M_kv, D]`, `V: [M_kv, D]`, `out: [M_q, D]` (where `D = nHeads * headDim`).
+ * - Never materializes `[M_q, M_kv]` score matrices!
+ * - When `captureHeatmap = true` (Cross-Attn with `M_kv = 77`), writes mean-over-heads
+ *   per-token attention probabilities into binding 4 (`attnMap[tok * M_q + q]`)!
+ * - Dispatch: [ceil(M_q / 64), nHeads, 1], @workgroup_size(64).
+ */
+export function compileMultiHeadAttnIR(
+  mQ: number,
+  mKv: number,
+  nHeads: number,
+  headDim: number,
+  causal = false,
+  captureHeatmap = false,
+  hasSubgroups = false,
+): CompiledKernelIR {
+  const D = nHeads * headDim;
+  const scale = 1.0 / Math.sqrt(headDim);
+  const headDim4 = headDim / 4;
+  const mapBinding = captureHeatmap
+    ? `@group(0) @binding(4) var<storage, read_write> attnMap: array<f32>;`
+    : ``;
+
+  // Fast-path: 16-lane Subgroup FlashAttention when headDim == 64 (headDim4 == 16) and !captureHeatmap!
+  // Each thread holds ONLY 1 vec4<f32> of Q and 1 vec4<f32> of acc (8 regs total, ZERO register spills!),
+  // 16 lanes read 100% coalesced K/V vectors, and subgroupShuffleXor reduces+broadcasts dot(q,k) in 4 cycles
+  // with ZERO workgroupBarrier()s!
+  if (!captureHeatmap && headDim4 === 16 && hasSubgroups) {
+    const wgsl = `
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vBuf: array<vec4<f32>>;
+
+@compute @workgroup_size(16, 4)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let lane: u32 = lid.x; // 0..15 (each lane owns 1 vec4 = 4 dims of headDim=64)
+  let qIdx: u32 = wg_id.x * 4u + lid.y;
+  let h: u32 = wg_id.y;
+  let validQ: bool = qIdx < ${mQ}u;
+
+  let d4: u32 = ${D / 4}u;
+  let hOff4: u32 = h * 16u;
+  let qBase: u32 = min(qIdx, ${mQ - 1}u) * d4 + hOff4;
+
+  let qVal: vec4<f32> = qBuf[qBase + lane];
+  var acc: vec4<f32> = vec4<f32>(0.0);
+  var maxS: f32 = -1e30;
+  var sumE: f32 = 0.0;
+
+  for (var kv: u32 = 0u; kv < ${mKv}u; kv++) {
+    let kBase: u32 = kv * d4 + hOff4;
+    var pDot: f32 = dot(qVal, kBuf[kBase + lane]);
+    // 16-lane butterfly reduction (reduces AND broadcasts exact dot to all 16 lanes in 4 instructions!)
+    pDot += subgroupShuffleXor(pDot, 8u);
+    pDot += subgroupShuffleXor(pDot, 4u);
+    pDot += subgroupShuffleXor(pDot, 2u);
+    pDot += subgroupShuffleXor(pDot, 1u);
+
+    let sc: f32 = ${causal ? `select(-1e30, pDot * ${scale}, kv <= qIdx)` : `pDot * ${scale}`};
+    let newMax: f32 = max(maxS, sc);
+    let rescale: f32 = exp(maxS - newMax);
+    let p: f32 = ${causal ? `select(0.0, exp(sc - newMax), kv <= qIdx)` : `exp(sc - newMax)`};
+    sumE = sumE * rescale + p;
+    maxS = newMax;
+    acc = acc * rescale + p * vBuf[kBase + lane];
+  }
+
+  if (validQ) {
+    outY[qBase + lane] = acc * (1.0 / max(sumE, 1e-12));
+  }
+}`;
+    const kind = causal ? "CAUSAL_SELF_ATTN" : "ONLINE_SELF_ATTN";
+    return wrapCustomIR(kind, [16, 4, 1], wgsl, ["ONLINE_FLASH_ATTN", "SUBGROUP_REDUCE", "VECTORIZE_VEC4"], [
+      `${kind}.subgroup16 Q[${mQ}, ${D}] @ K[${mKv}, ${D}]^T (heads=${nHeads}, headDim=${headDim})`,
+      `ZERO-BARRIER 16-lane subgroupShuffleXor dot + coalesced vec4 K/V (8 regs/thread)`,
+    ]);
+  }
+
+  // When capturing heatmap (M_kv = 77, small!), 2-pass exact softmax lets us write exact
+  // normalized probabilities `exp(s - max) / sum` for head 0..nHeads directly!
+  // For general self-attention (M_kv up to 4096), single-pass online softmax (FlashAttention)!
+  const wgsl = captureHeatmap
+    ? `
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vBuf: array<vec4<f32>>;
+${mapBinding}
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let qIdx: u32 = wg_id.x * 64u + lid.x;
+  let h: u32 = wg_id.y;
+  if (qIdx >= ${mQ}u) { return; }
+
+  let d4: u32 = ${D / 4}u;
+  let hOff4: u32 = h * ${headDim4}u;
+  let qBase: u32 = qIdx * d4 + hOff4;
+
+  var qReg: array<vec4<f32>, ${headDim4}>;
+  for (var d: u32 = 0u; d < ${headDim4}u; d++) { qReg[d] = qBuf[qBase + d]; }
+
+  var scores: array<f32, ${mKv}>;
+  var maxS: f32 = -1e30;
+  for (var kv: u32 = 0u; kv < ${mKv}u; kv++) {
+    let kBase: u32 = kv * d4 + hOff4;
+    var dotV: f32 = 0.0;
+    for (var d: u32 = 0u; d < ${headDim4}u; d++) { dotV += dot(qReg[d], kBuf[kBase + d]); }
+    let sc: f32 = dotV * ${scale};
+    scores[kv] = sc;
+    maxS = max(maxS, sc);
+  }
+  var sumE: f32 = 0.0;
+  for (var kv: u32 = 0u; kv < ${mKv}u; kv++) {
+    let e: f32 = exp(scores[kv] - maxS);
+    scores[kv] = e;
+    sumE += e;
+  }
+  let invS: f32 = 1.0 / max(sumE, 1e-12);
+  var acc: array<vec4<f32>, ${headDim4}>;
+  for (var d: u32 = 0u; d < ${headDim4}u; d++) { acc[d] = vec4<f32>(0.0); }
+  for (var kv: u32 = 0u; kv < ${mKv}u; kv++) {
+    let p: f32 = scores[kv] * invS;
+    if (h == 0u) {
+      attnMap[kv * ${mQ}u + qIdx] = p;
+    }
+    let vBase: u32 = kv * d4 + hOff4;
+    for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+      acc[d] += p * vBuf[vBase + d];
+    }
+  }
+  for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+    outY[qBase + d] = acc[d];
+  }
+}`
+    : `
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vBuf: array<vec4<f32>>;
+
+// Shared-memory tiled FlashAttention: cooperatively load 32 K & V vectors (8 KB smem)
+// so 64 query threads reuse each K/V vector 64x from on-chip SRAM!
+var<workgroup> kSmem: array<vec4<f32>, ${32 * headDim4}>;
+var<workgroup> vSmem: array<vec4<f32>, ${32 * headDim4}>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let tid: u32 = lid.x;
+  let qIdx: u32 = wg_id.x * 64u + tid;
+  let h: u32 = wg_id.y;
+  let validQ: bool = qIdx < ${mQ}u;
+
+  let d4: u32 = ${D / 4}u;
+  let hOff4: u32 = h * ${headDim4}u;
+  let qBase: u32 = min(qIdx, ${mQ - 1}u) * d4 + hOff4;
+
+  var qReg: array<vec4<f32>, ${headDim4}>;
+  var acc: array<vec4<f32>, ${headDim4}>;
+  for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+    qReg[d] = qBuf[qBase + d];
+    acc[d] = vec4<f32>(0.0);
+  }
+
+  let kvLimit: u32 = ${causal ? `qIdx + 1u` : `${mKv}u`};
+  var maxS: f32 = -1e30;
+  var sumE: f32 = 0.0;
+
+  for (var kvTile: u32 = 0u; kvTile < ${mKv}u; kvTile += 32u) {
+    // Cooperative load 32 K and V vectors into shared memory (32 * headDim4 vec4s)
+    for (var i: u32 = tid; i < ${32 * headDim4}u; i += 64u) {
+      let rowLoc: u32 = i / ${headDim4}u;
+      let d: u32 = i % ${headDim4}u;
+      let kv: u32 = kvTile + rowLoc;
+      if (kv < ${mKv}u) {
+        let base: u32 = kv * d4 + hOff4 + d;
+        kSmem[i] = kBuf[base];
+        vSmem[i] = vBuf[base];
+      } else {
+        kSmem[i] = vec4<f32>(0.0);
+        vSmem[i] = vec4<f32>(0.0);
+      }
+    }
+    workgroupBarrier();
+
+    if (validQ) {
+      let tileEnd: u32 = min(32u, ${mKv}u - kvTile);
+      for (var t: u32 = 0u; t < tileEnd; t++) {
+        let kv: u32 = kvTile + t;
+        if (kv < kvLimit) {
+          let sBase: u32 = t * ${headDim4}u;
+          var dotV: f32 = 0.0;
+          for (var d: u32 = 0u; d < ${headDim4}u; d++) { dotV += dot(qReg[d], kSmem[sBase + d]); }
+          let sc: f32 = dotV * ${scale};
+          let newMax: f32 = max(maxS, sc);
+          let rescale: f32 = exp(maxS - newMax);
+          let p: f32 = exp(sc - newMax);
+          sumE = sumE * rescale + p;
+          maxS = newMax;
+          for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+            acc[d] = acc[d] * rescale + p * vSmem[sBase + d];
+          }
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+
+  if (validQ) {
+    let invS: f32 = 1.0 / max(sumE, 1e-12);
+    for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+      outY[qBase + d] = acc[d] * invS;
+    }
+  }
+}`;
+
+  const kind = captureHeatmap ? "CROSS_ATTN_HEATMAP" : causal ? "CAUSAL_SELF_ATTN" : "ONLINE_SELF_ATTN";
+  return wrapCustomIR(kind, [64, 1, 1], wgsl, ["ONLINE_FLASH_ATTN", "VECTORIZE_VEC4"], [
+    `${kind} Q[${mQ}, ${D}] @ K[${mKv}, ${D}]^T (heads=${nHeads}, headDim=${headDim})`,
+  ]);
+}
+
+/** Add broadcast time embedding `[C]` to NHWC tensor `[HW, C]` in-place (or into out). */
+export function compileAddTimeEmbIR(HW: number, C: number): CompiledKernelIR {
+  const total = HW * C;
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+@group(0) @binding(2) var<storage, read> tEmb: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i: u32 = gid.x;
+  if (i >= ${total}u) { return; }
+  outY[i] = inX[i] + tEmb[i % ${C}u];
+}`;
+  return wrapCustomIR("ADD_TIME_EMB", [256, 1, 1], wgsl, ["FUSE_RESIDUAL_ADD"], [
+    `BROADCAST_ADD out[${HW}, ${C}] = inX + timeEmb[0..${C - 1}]`,
+  ]);
+}
+
+/** Elementwise residual add: out[i] = a[i] + b[i]. Supports 2D grid wrapping for >16M elements! */
+export function compileAddIR(total: number): CompiledKernelIR {
+  const isV4 = total % 4 === 0;
+  const count = isV4 ? total / 4 : total;
+  const elemT = isV4 ? "vec4<f32>" : "f32";
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<${elemT}>;
+@group(0) @binding(1) var<storage, read> a: array<${elemT}>;
+@group(0) @binding(2) var<storage, read> b: array<${elemT}>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let i: u32 = (wg_id.y * 32768u + wg_id.x) * 256u + lid.x;
+  if (i >= ${count}u) { return; }
+  outY[i] = a[i] + b[i];
+}`;
+  return wrapCustomIR("RESIDUAL_ADD", [256, 1, 1], wgsl, ["VECTORIZE_VEC4", "FUSE_RESIDUAL_ADD"], [
+    `ADD out[${total}] = a + b`,
+  ]);
+}
+
+/** Concatenate two NHWC tensors `[HW, C1]` and `[HW, C2]` along channels -> `[HW, C1 + C2]`. */
+export function compileConcatChannelsIR(HW: number, c1: number, c2: number): CompiledKernelIR {
+  const cOut = c1 + c2;
+  const total = HW * cOut;
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx: u32 = gid.x;
+  if (idx >= ${total}u) { return; }
+  let p: u32 = idx / ${cOut}u;
+  let c: u32 = idx % ${cOut}u;
+  if (c < ${c1}u) {
+    outY[idx] = a[p * ${c1}u + c];
+  } else {
+    outY[idx] = b[p * ${c2}u + (c - ${c1}u)];
+  }
+}`;
+  return wrapCustomIR("CONCAT_SKIP", [256, 1, 1], wgsl, [], [
+    `CONCAT_C [${HW}, ${c1}] ++ [${HW}, ${c2}] -> [${HW}, ${cOut}]`,
+  ]);
+}
+
+/** Nearest-neighbor 2× spatial upsample in NHWC using vec4<f32>: `[H, W, C] -> [2H, 2W, C]` (2D grid wrap!). */
+export function compileUpsample2xIR(H: number, W: number, C: number): CompiledKernelIR {
+  const H2 = H * 2;
+  const W2 = W * 2;
+  const C4 = C / 4;
+  const total4 = H2 * W2 * C4;
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> inX: array<vec4<f32>>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let idx: u32 = (wg_id.y * 32768u + wg_id.x) * 256u + lid.x;
+  if (idx >= ${total4}u) { return; }
+  let c4: u32 = idx % ${C4}u;
+  let p: u32 = idx / ${C4}u;
+  let oy: u32 = p / ${W2}u;
+  let ox: u32 = p % ${W2}u;
+  let iy: u32 = oy >> 1u;
+  let ix: u32 = ox >> 1u;
+  outY[idx] = inX[(iy * ${W}u + ix) * ${C4}u + c4];
+}`;
+  return wrapCustomIR("UPSAMPLE_2X", [256, 1, 1], wgsl, ["VECTORIZE_VEC4"], [
+    `NEAREST_2X.vec4 [${H}x${W}x${C}] -> [${H2}x${W2}x${C}]`,
+  ]);
+}
+
+/**
+ * Single-head 512-dim Self-Attention for AutoencoderKL VAE mid_block (`64×64 = 4096` tokens, `D = 512`).
+ * Uses 1 workgroup per query pixel (`@workgroup_size(128)` -> 128 `vec4<f32>` = 512 dims)
+ * so Q fits in registers (`1 vec4` per thread!) with zero register spilling!
+ */
+export function compileVaeMidAttnIR(mQ = 4096, D = 512): CompiledKernelIR {
+  const D4 = D / 4; // 128
+  const scale = 1.0 / Math.sqrt(D);
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kBuf: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> vBuf: array<vec4<f32>>;
+
+var<workgroup> smem: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let qIdx: u32 = wg_id.x;
+  let tid: u32 = lid.x;
+  if (qIdx >= ${mQ}u) { return; }
+
+  let qVal: vec4<f32> = qBuf[qIdx * ${D4}u + tid];
+  var acc: vec4<f32> = vec4<f32>(0.0);
+  var maxS: f32 = -1e30;
+  var sumE: f32 = 0.0;
+
+  for (var kv: u32 = 0u; kv < ${mQ}u; kv++) {
+    let kBase: u32 = kv * ${D4}u;
+    smem[tid] = dot(qVal, kBuf[kBase + tid]);
+    workgroupBarrier();
+    for (var st: u32 = 64u; st > 0u; st >>= 1u) {
+      if (tid < st) { smem[tid] += smem[tid + st]; }
+      workgroupBarrier();
+    }
+    let sc: f32 = smem[0] * ${scale};
+    let newMax: f32 = max(maxS, sc);
+    let rescale: f32 = exp(maxS - newMax);
+    let p: f32 = exp(sc - newMax);
+    sumE = sumE * rescale + p;
+    maxS = newMax;
+    acc = acc * rescale + p * vBuf[kBase + tid];
+    workgroupBarrier();
+  }
+  outY[qIdx * ${D4}u + tid] = acc * (1.0 / max(sumE, 1e-12));
+}`;
+  return wrapCustomIR("VAE_MID_ATTN", [128, 1, 1], wgsl, ["ONLINE_FLASH_ATTN", "VECTORIZE_VEC4"], [
+    `ONLINE_ATTN.1head Q[${mQ}, ${D}] @ K[${mQ}, ${D}]^T`,
+  ]);
+}
+
+/** TAESD latent clamp: `out[i] = 3.0 * tanh(x[i] / 3.0)` (matches madebyollin/taesd). */
+export function compileTaesdClampIR(total: number): CompiledKernelIR {
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i: u32 = gid.x;
+  if (i >= ${total}u) { return; }
+  outY[i] = 3.0 * tanh(clamp(inX[i] / 3.0, -10.0, 10.0));
+}`;
+  return wrapCustomIR("TAESD_CLAMP", [256, 1, 1], wgsl, [], [`CLAMP 3*tanh(z/3) [${total}]`]);
+}
+
+/** Scale a buffer by a scalar constant (e.g. `1 / 0.18215` for VAE decode). */
+export function compileScaleIR(total: number, scale: number): CompiledKernelIR {
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> inX: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i: u32 = gid.x;
+  if (i >= ${total}u) { return; }
+  outY[i] = inX[i] * ${scale};
+}`;
+  return wrapCustomIR("SCALE_LATENT", [256, 1, 1], wgsl, [], [`MUL [${total}] * ${scale}`]);
+}
+
+/** CLIP token + position embedding lookup on GPU (`[77, 1024]`). */
+export function compileClipEmbedIR(seqLen = 77, dim = 1024): CompiledKernelIR {
+  const total = seqLen * dim;
+  const wgsl = `
+@group(0) @binding(0) var<storage, read_write> outY: array<f32>;
+@group(0) @binding(1) var<storage, read> tokenIds: array<u32>;
+@group(0) @binding(2) var<storage, read> tokEmbF16: array<u32>;
+@group(0) @binding(3) var<storage, read> posEmbF16: array<u32>;
+${UNPACK_F16_HELPER}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx: u32 = gid.x;
+  if (idx >= ${total}u) { return; }
+  let pos: u32 = idx / ${dim}u;
+  let d: u32 = idx % ${dim}u;
+  let tokId: u32 = tokenIds[pos];
+  let tIdx: u32 = tokId * ${dim}u + d;
+  let pIdx: u32 = pos * ${dim}u + d;
+  outY[idx] = unpackF16At(tokEmbF16[tIdx >> 1u], tIdx) + unpackF16At(posEmbF16[pIdx >> 1u], pIdx);
+}`;
+  return wrapCustomIR("CLIP_EMBED", [256, 1, 1], wgsl, ["PACK_F16_WEIGHTS"], [
+    `EMBED [${seqLen}, ${dim}] = tokEmb[ids] + posEmb[0..${seqLen - 1}]`,
+  ]);
+}
