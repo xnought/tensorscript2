@@ -1,5 +1,11 @@
 import type { ManagedBuffer } from "./bufferPool.js";
 
+/** Compute a 1D or 2D-wrapped workgroup dispatch grid that always respects WebGPU's 65,535 limit. */
+export function grid1DWrap(total: number, wg = 256, maxX = 32768): [number, number, number] {
+  const n = Math.max(1, Math.ceil(total / wg));
+  return n <= maxX ? [n, 1, 1] : [maxX, Math.ceil(n / maxX), 1];
+}
+
 export interface DispatchSpec {
   /** Stable cache key for this shader (typically canonical WGSL or kernel AST key). */
   key: string;

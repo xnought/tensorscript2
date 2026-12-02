@@ -231,6 +231,26 @@ export class BufferPool {
     }
   }
 
+  /**
+   * Leak-safe scoped temp buffer helper: every buffer allocated via `alloc` is guaranteed
+   * to be released in `finally`, even if an error or WebGPU validation failure occurs.
+   */
+  async withTempBuffers<T>(
+    fn: (alloc: (byteLength: number) => ManagedBuffer) => Promise<T>,
+  ): Promise<T> {
+    const temps: ManagedBuffer[] = [];
+    const alloc = (byteLength: number): ManagedBuffer => {
+      const b = this.acquire(byteLength);
+      temps.push(b);
+      return b;
+    };
+    try {
+      return await fn(alloc);
+    } finally {
+      for (const b of temps) this.release(b);
+    }
+  }
+
   getStats(): PoolStats {
     let pooledBuffers = 0;
     for (const list of this.freeLists.values()) pooledBuffers += list.length;

@@ -249,7 +249,7 @@ export class LlmEngine {
 
     // Compile all kernels through KernelIR -> optimizeKernelIR() -> lowerKernelIRToWGSL()
     const irOpts = { hasSubgroups: this.ctx.hasSubgroups };
-    this.irRmsNorm = compileRmsNormIR(dim, this.config.rmsEps);
+    this.irRmsNorm = compileRmsNormIR(dim, this.config.rmsEps, irOpts);
     this.irWqkv = compileQ4GemvIR("Q4_FUSED_QKV", dim, qDim + 2 * kvDim, false, 1.0, 0.0, irOpts);
     this.irWoRes = compileQ4GemvIR("Q4_OUT_RESIDUAL", qDim, dim, false, 1.0, this.config.residualScale, irOpts);
     if (this.config.fullVectorQkNorm) {
@@ -281,7 +281,7 @@ export class LlmEngine {
         `SCATTER.f16x2 kCache[kvH, posBuf[0], :], vCache[kvH, posBuf[0], :]`,
       ],
     );
-    this.irGqa = compileGqaDecodeIR(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale, true);
+    this.irGqa = compileGqaDecodeIR(nHeads, nKvHeads, headDim, maxSeq, this.config.attnScale, true, irOpts);
     this.irLmHead = compileQ4GemvIR(
       "Q4_LM_HEAD",
       dim,
@@ -294,7 +294,7 @@ export class LlmEngine {
     this.irArgmax = compileArgmaxIR(vocabSize);
 
     if (numExperts > 0) {
-      this.irRouterGemv = compileMoeRouterGemvIR(dim, numExperts);
+      this.irRouterGemv = compileMoeRouterGemvIR(dim, numExperts, irOpts);
       const topKWgsl = buildMoeTopKSoftmaxWGSL(numExperts, topK, this.config.renormTopK);
       this.irRouterTopK = wrapCustomIR(
         `MOE_TOPK_${numExperts}X${topK}`,

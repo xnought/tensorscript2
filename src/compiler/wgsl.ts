@@ -21,6 +21,7 @@ export interface KernelConfig {
   readonly matmul?: MatmulConfig;
   readonly wgSize?: 64 | 128 | 256;
   readonly vec4?: boolean;
+  readonly hasSubgroups?: boolean;
 }
 
 export interface CompiledKernel {
@@ -163,6 +164,53 @@ export function compileKernelToWGSL(
     const cacheInSmem = axisSize <= 2048;
 
     if (useV4 && cacheInSmem) {
+      if (config.hasSubgroups) {
+        const wgsl = [
+          `enable subgroups;`,
+          `@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;`,
+          `@group(0) @binding(1) var<storage, read> in_0: array<vec4<f32>>;`,
+          `var<workgroup> rowBuf: array<vec4<f32>, ${len}>;`,
+          `var<workgroup> sgPart: array<f32, 16>;`,
+          ``,
+          `@compute @workgroup_size(${WG})`,
+          `fn main(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>, @builtin(subgroup_invocation_id) sgLane: u32, @builtin(subgroup_size) sgSize: u32) {`,
+          `  ${rowDecl}`,
+          `  if (row >= ${outerSize}u) { return; }`,
+          `  let lid: u32 = local_id.x;`,
+          `  let sgId: u32 = lid / sgSize;`,
+          `  let numSg: u32 = ${WG}u / sgSize;`,
+          `  let base: u32 = row * ${len}u;`,
+          `  var localMax: f32 = -3.402823466e+38;`,
+          `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+          `    let v: vec4<f32> = in_0[base + i];`,
+          `    rowBuf[i] = v;`,
+          `    localMax = max(localMax, max(max(v.x, v.y), max(v.z, v.w)));`,
+          `  }`,
+          `  let sgMax: f32 = subgroupMax(localMax);`,
+          `  if (sgLane == 0u) { sgPart[sgId] = sgMax; }`,
+          `  workgroupBarrier();`,
+          `  var rowMax: f32 = -3.402823466e+38;`,
+          `  for (var s: u32 = 0u; s < numSg; s++) { rowMax = max(rowMax, sgPart[s]); }`,
+          `  let maxV: vec4<f32> = vec4<f32>(rowMax);`,
+          `  var localSum: f32 = 0.0;`,
+          `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+          `    let e: vec4<f32> = exp(rowBuf[i] - maxV);`,
+          `    rowBuf[i] = e;`,
+          `    localSum += (e.x + e.y) + (e.z + e.w);`,
+          `  }`,
+          `  let sgSum: f32 = subgroupAdd(localSum);`,
+          `  if (sgLane == 0u) { sgPart[sgId] = sgSum; }`,
+          `  workgroupBarrier();`,
+          `  var rowSum: f32 = 0.0;`,
+          `  for (var s: u32 = 0u; s < numSg; s++) { rowSum += sgPart[s]; }`,
+          `  let invSum: vec4<f32> = vec4<f32>(1.0 / rowSum);`,
+          `  for (var i: u32 = lid; i < ${len}u; i += ${WG}u) {`,
+          `    out[base + i] = rowBuf[i] * invSum;`,
+          `  }`,
+          `}`,
+        ].join("\n");
+        return { key: wgsl, wgsl, workgroups, label: `softmax_v4_sg_${outerSize}x${axisSize}` };
+      }
       const wgsl = [
         `@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;`,
         `@group(0) @binding(1) var<storage, read> in_0: array<vec4<f32>>;`,
@@ -711,6 +759,50 @@ export function compileKernelToWGSL(
     const accCollapse = isMax
       ? "max(max(acc4.x, acc4.y), max(acc4.z, acc4.w))"
       : "((acc4.x + acc4.y) + (acc4.z + acc4.w))";
+
+    if (config.hasSubgroups) {
+      const sgOp = isMax ? "subgroupMax" : "subgroupAdd";
+      const sgPostStmts: string[] = [];
+      const sgPostMemo = new Map<string, string>();
+      const sgPostRes = emitExpr(
+        plan.root,
+        { flat: Idx.var("out_idx", outN), dims: null, valid: Bool.true() },
+        sgPostStmts,
+        sgPostMemo,
+        true,
+        { nodeId: redNode.id, varName: "finalVal" },
+      );
+      const wgsl = [
+        `enable subgroups;`,
+        `@group(0) @binding(0) var<storage, read_write> out: array<f32>;`,
+        `@group(0) @binding(1) var<storage, read> in_0: array<vec4<f32>>;`,
+        `var<workgroup> sgPart: array<f32, 16>;`,
+        ``,
+        `@compute @workgroup_size(${WG})`,
+        `fn main(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>, @builtin(subgroup_invocation_id) sgLane: u32, @builtin(subgroup_size) sgSize: u32) {`,
+        `  ${outIdxDecl}`,
+        `  if (out_idx >= ${outN}u) { return; }`,
+        `  let lid: u32 = local_id.x;`,
+        `  let sgId: u32 = lid / sgSize;`,
+        `  let numSg: u32 = ${WG}u / sgSize;`,
+        `  let base4: u32 = out_idx * ${redN4}u;`,
+        `  var acc4: vec4<f32> = ${accInit};`,
+        `  for (var r_i: u32 = lid; r_i < ${redN4}u; r_i += ${WG}u) {`,
+        `    ${accUpdate}`,
+        `  }`,
+        `  let sgVal: f32 = ${sgOp}(${accCollapse});`,
+        `  if (sgLane == 0u) { sgPart[sgId] = sgVal; }`,
+        `  workgroupBarrier();`,
+        `  if (lid == 0u) {`,
+        `    var finalVal: f32 = ${initVal};`,
+        `    for (var s: u32 = 0u; s < numSg; s++) { finalVal = ${combine("finalVal", "sgPart[s]")}; }`,
+        ...sgPostStmts.map((s) => `    ${s}`),
+        `    out[out_idx] = ${sgPostRes};`,
+        `  }`,
+        `}`,
+      ].join("\n");
+      return { key: wgsl, wgsl, workgroups, label: `red2stage_v4_sg_${redNode.op}_${outN}x${redN}` };
+    }
 
     const wgsl = [
       `@group(0) @binding(0) var<storage, read_write> out: array<f32>;`,

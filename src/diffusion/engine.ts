@@ -12,7 +12,7 @@ import type { CompiledKernelIR, KPassName } from "../ir/kernelIr.js";
 import type { GgufSource } from "../llm/gguf.js";
 import type { ManagedBuffer } from "../runtime/bufferPool.js";
 import type { RuntimeContext } from "../runtime/device.js";
-import type { DispatchSpec } from "../runtime/executor.js";
+import { type DispatchSpec, grid1DWrap } from "../runtime/executor.js";
 import { type ClipTokenized, ClipTokenizer } from "./clipTokenizer.js";
 import {
   compileAddIR,
@@ -197,11 +197,6 @@ interface TaesdBlockW {
 
 function grid2D(M: number, N: number, bm = 64, bn = 64): [number, number, number] {
   return [Math.ceil(N / bn), Math.ceil(M / bm), 1];
-}
-
-function grid1DWrap(total: number, wg = 256): [number, number, number] {
-  const n = Math.ceil(total / wg);
-  return n <= 32768 ? [n, 1, 1] : [32768, Math.ceil(n / 32768), 1];
 }
 
 function grid1D(total: number, wg = 256): [number, number, number] {

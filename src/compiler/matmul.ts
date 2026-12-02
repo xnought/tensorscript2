@@ -235,7 +235,12 @@ export function compileMatmulKernel(
   const batchB = srcB.shape.slice(0, -2);
   const B = numel(outBatchShape);
 
-  const { wgX, wgY, tm: TM, tn: TN, bk: BK, padSmem } = cfg;
+  // Shape-aware default tile: avoid wasting 50% of threads on BN=128 when N <= 64!
+  const activeCfg: MatmulConfig =
+    cfg === DEFAULT_MATMUL_CONFIG && N <= 64
+      ? { wgX: 8, wgY: 8, tm: 8, tn: 8, bk: 16, padSmem: true }
+      : cfg;
+  const { wgX, wgY, tm: TM, tn: TN, bk: BK, padSmem } = activeCfg;
   const BM = wgY * TM;
   const BN = wgX * TN;
   const numThreads = wgX * wgY;

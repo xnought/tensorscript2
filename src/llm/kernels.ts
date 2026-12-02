@@ -117,8 +117,46 @@ export function compileQ4MoeDownIR(
   return compileKernelIR(raw, opts);
 }
 
-export function compileRmsNormIR(dim: number, eps: number): CompiledKernelIR {
+export function compileRmsNormIR(dim: number, eps: number, opts?: KernelOptOptions): CompiledKernelIR {
   const dim4 = dim / 4;
+  if (opts?.hasSubgroups) {
+    const wgsl = `
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> outY: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> xIn: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> weight: array<vec4<f32>>;
+
+var<workgroup> sgPart: array<f32, 16>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(subgroup_invocation_id) sgLane: u32,
+  @builtin(subgroup_size) sgSize: u32
+) {
+  let tid: u32 = lid.x;
+  let sgId: u32 = tid / sgSize;
+  let numSg: u32 = 256u / sgSize;
+  var ss: f32 = 0.0;
+  for (var i: u32 = tid; i < ${dim4}u; i += 256u) {
+    let v = xIn[i];
+    ss += dot(v, v);
+  }
+  let sgSum: f32 = subgroupAdd(ss);
+  if (sgLane == 0u) { sgPart[sgId] = sgSum; }
+  workgroupBarrier();
+  var totalSs: f32 = 0.0;
+  for (var s: u32 = 0u; s < numSg; s++) { totalSs += sgPart[s]; }
+  let invRms: f32 = inverseSqrt(totalSs / ${dim}.0 + ${eps});
+  for (var i: u32 = tid; i < ${dim4}u; i += 256u) {
+    outY[i] = xIn[i] * invRms * weight[i];
+  }
+}`;
+    return wrapCustomIR("RMSNORM", [256, 1, 1], wgsl, ["VECTORIZE_VEC4", "SUBGROUP_REDUCE"], [
+      `RMSNORM.vec4.subgroupAdd dim=${dim}, eps=${eps} (1 barrier)`,
+    ]);
+  }
   return compileKernelIR({
     name: "RMSNORM",
     workgroupSize: [256, 1, 1],
@@ -169,8 +207,47 @@ export function compileRmsNormIR(dim: number, eps: number): CompiledKernelIR {
   });
 }
 
-export function compileMoeRouterGemvIR(dim: number, numExperts: number): CompiledKernelIR {
+export function compileMoeRouterGemvIR(
+  dim: number,
+  numExperts: number,
+  opts?: KernelOptOptions,
+): CompiledKernelIR {
   const dim4 = dim / 4;
+  if (opts?.hasSubgroups) {
+    // 16 lanes per expert (4 experts/WG at (16,4)) -> zero-barrier subgroupShuffleDown reduction!
+    const wgsl = `
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> outLogits: array<f32>;
+@group(0) @binding(1) var<storage, read> xVec: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> routerW: array<vec4<f32>>;
+
+@compute @workgroup_size(16, 4)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let e: u32 = wg_id.x * 4u + lid.y;
+  let lane: u32 = lid.x;
+  var acc: f32 = 0.0;
+  if (e < ${numExperts}u) {
+    let base: u32 = e * ${dim4}u;
+    for (var i: u32 = lane; i < ${dim4}u; i += 16u) {
+      acc += dot(routerW[base + i], xVec[i]);
+    }
+  }
+  acc += subgroupShuffleDown(acc, 8u);
+  acc += subgroupShuffleDown(acc, 4u);
+  acc += subgroupShuffleDown(acc, 2u);
+  acc += subgroupShuffleDown(acc, 1u);
+  if (lane == 0u && e < ${numExperts}u) {
+    outLogits[e] = acc;
+  }
+}`;
+    return wrapCustomIR(`MOE_ROUTER_${numExperts}`, [16, 4, 1], wgsl, ["VECTORIZE_VEC4", "SUBGROUP_REDUCE"], [
+      `GEMV.vec4.subgroup16 routerW[${numExperts}, ${dim}] @ xVec (0 barriers, 0 smem)`,
+    ]);
+  }
   return compileKernelIR({
     name: `MOE_ROUTER_${numExperts}`,
     workgroupSize: [32, 4, 1],
@@ -223,9 +300,91 @@ export function compileGqaDecodeIR(
   maxSeq: number,
   attnScale: number,
   packF16Kv = false,
+  opts?: KernelOptOptions,
 ): CompiledKernelIR {
   const groupSize = nHeads / nKvHeads;
   const headDim4 = headDim / 4;
+  if (opts?.hasSubgroups && packF16Kv) {
+    const wgsl = `
+enable subgroups;
+
+@group(0) @binding(0) var<storage, read_write> outAttn: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> qBuf: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> kCache: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> vCache: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> posBuf: array<u32>;
+
+var<workgroup> qSmem: array<vec4<f32>, ${headDim4}>;
+var<workgroup> scores: array<f32, ${maxSeq}>;
+var<workgroup> sgPart: array<f32, 8>;
+
+@compute @workgroup_size(64)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(subgroup_invocation_id) sgLane: u32,
+  @builtin(subgroup_size) sgSize: u32
+) {
+  let h: u32 = wg_id.x;
+  let kvH: u32 = h / ${groupSize}u;
+  let tid: u32 = lid.x;
+  let sgId: u32 = tid / sgSize;
+  let numSg: u32 = 64u / sgSize;
+  let seqLen: u32 = posBuf[0] + 1u;
+  let qBase4: u32 = h * ${headDim4}u;
+  let kvBase4: u32 = kvH * ${maxSeq}u * ${headDim4}u;
+
+  if (tid < ${headDim4}u) { qSmem[tid] = qBuf[qBase4 + tid]; }
+  workgroupBarrier();
+
+  var localMax: f32 = -1e30;
+  for (var t: u32 = tid; t < seqLen; t += 64u) {
+    let kOff4: u32 = kvBase4 + t * ${headDim4}u;
+    var dotVal: f32 = 0.0;
+    for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+      let kp = kCache[kOff4 + d];
+      dotVal += dot(qSmem[d], vec4<f32>(unpack2x16float(kp.x), unpack2x16float(kp.y)));
+    }
+    let sc: f32 = dotVal * ${attnScale};
+    scores[t] = sc;
+    localMax = max(localMax, sc);
+  }
+  let sgMax: f32 = subgroupMax(localMax);
+  if (sgLane == 0u) { sgPart[sgId] = sgMax; }
+  workgroupBarrier();
+  var maxScore: f32 = -1e30;
+  for (var s: u32 = 0u; s < numSg; s++) { maxScore = max(maxScore, sgPart[s]); }
+
+  var localSum: f32 = 0.0;
+  for (var t: u32 = tid; t < seqLen; t += 64u) {
+    let e: f32 = exp(scores[t] - maxScore);
+    scores[t] = e;
+    localSum += e;
+  }
+  let sgSum: f32 = subgroupAdd(localSum);
+  if (sgLane == 0u) { sgPart[sgId] = sgSum; }
+  workgroupBarrier();
+  var sumExp: f32 = 0.0;
+  for (var s: u32 = 0u; s < numSg; s++) { sumExp += sgPart[s]; }
+  let invSum: f32 = 1.0 / sumExp;
+
+  if (tid < ${headDim4}u) {
+    var acc: vec4<f32> = vec4<f32>(0.0);
+    for (var t: u32 = 0u; t < seqLen; t++) {
+      let vp = vCache[kvBase4 + t * ${headDim4}u + tid];
+      acc += (scores[t] * invSum) * vec4<f32>(unpack2x16float(vp.x), unpack2x16float(vp.y));
+    }
+    outAttn[qBase4 + tid] = acc;
+  }
+}`;
+    return wrapCustomIR(
+      "GQA_ATTN_DECODE",
+      [64, 1, 1],
+      wgsl,
+      ["HOIST_SMEM_METADATA", "PACK_F16_KVCACHE", "SUBGROUP_REDUCE", "VECTORIZE_VEC4"],
+      [`GQA.f16kv.subgroup heads=${nHeads}/${nKvHeads}, headDim=${headDim}, maxSeq=${maxSeq} (2 barriers)`],
+    );
+  }
   const kvElemType = packF16Kv ? ("vec2<u32>" as const) : ("vec4<f32>" as const);
   const passes: KPassName[] = packF16Kv
     ? ["HOIST_SMEM_METADATA", "PACK_F16_KVCACHE", "PARALLEL_TREE_REDUCE"]

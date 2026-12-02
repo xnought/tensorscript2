@@ -166,9 +166,9 @@ export function generateCandidateConfigs(plan: KernelPlan): KernelConfig[] {
  * 2. Cached hardware-autotuned KernelConfig
  * 3. Default KernelConfig
  */
-export function compileKernelWithOverrides(plan: KernelPlan): CompiledKernel {
-  const defaultCompiled = compileKernelToWGSL(plan);
-  const sKey = defaultCompiled.wgsl;
+export function compileKernelWithOverrides(plan: KernelPlan, hasSubgroups = false): CompiledKernel {
+  const defaultCompiled = compileKernelToWGSL(plan, { hasSubgroups });
+  const sKey = compileKernelToWGSL(plan).wgsl;
   const override = wgslOverrides.get(sKey);
   if (override) {
     return {
@@ -180,7 +180,7 @@ export function compileKernelWithOverrides(plan: KernelPlan): CompiledKernel {
   }
   const cachedCfg = tunedCache.get(hashKey(sKey));
   if (cachedCfg) {
-    return compileKernelToWGSL(plan, cachedCfg);
+    return compileKernelToWGSL(plan, { ...cachedCfg, hasSubgroups });
   }
   return defaultCompiled;
 }

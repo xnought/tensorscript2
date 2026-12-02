@@ -138,7 +138,7 @@ export function jit<
           const dummyOut = ctx.bufferPool.acquireStorage(numel(plan.root.shape) * 4);
           dummyTemps.push(dummyOut);
         } else {
-          compiled = compileKernelWithOverrides(plan);
+          compiled = compileKernelWithOverrides(plan, ctx.hasSubgroups);
         }
 
         steps.push({

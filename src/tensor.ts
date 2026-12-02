@@ -524,7 +524,7 @@ export class Tensor {
 
       const compiled = doAutotune
         ? await autotuneKernel(plan, inputBufs, ctx)
-        : compileKernelWithOverrides(plan);
+        : compileKernelWithOverrides(plan, ctx.hasSubgroups);
 
       dispatches.push({
         key: compiled.key,
