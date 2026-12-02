@@ -304,7 +304,8 @@ export function compileGqaDecodeIR(
 ): CompiledKernelIR {
   const groupSize = nHeads / nKvHeads;
   const headDim4 = headDim / 4;
-  if (opts?.hasSubgroups && packF16Kv) {
+  if (opts?.hasSubgroups && packF16Kv && (256 % headDim4 === 0)) {
+    const tStride = 256 / headDim4;
     const wgsl = `
 enable subgroups;
 
@@ -315,10 +316,12 @@ enable subgroups;
 @group(0) @binding(4) var<storage, read> posBuf: array<u32>;
 
 var<workgroup> qSmem: array<vec4<f32>, ${headDim4}>;
-var<workgroup> scores: array<f32, ${maxSeq}>;
-var<workgroup> sgPart: array<f32, 8>;
+var<workgroup> scores: array<f32, 256>;
+var<workgroup> vAccSmem: array<vec4<f32>, 256>;
+var<workgroup> sgMaxPart: array<f32, 16>;
+var<workgroup> sgSumPart: array<f32, 16>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(256)
 fn main(
   @builtin(workgroup_id) wg_id: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -329,60 +332,78 @@ fn main(
   let kvH: u32 = h / ${groupSize}u;
   let tid: u32 = lid.x;
   let sgId: u32 = tid / sgSize;
-  let numSg: u32 = 64u / sgSize;
+  let numSg: u32 = 256u / sgSize;
   let seqLen: u32 = posBuf[0] + 1u;
   let qBase4: u32 = h * ${headDim4}u;
   let kvBase4: u32 = kvH * ${maxSeq}u * ${headDim4}u;
+  let dIdx: u32 = tid % ${headDim4}u;
+  let tLane: u32 = tid / ${headDim4}u;
 
   if (tid < ${headDim4}u) { qSmem[tid] = qBuf[qBase4 + tid]; }
   workgroupBarrier();
 
-  var localMax: f32 = -1e30;
-  for (var t: u32 = tid; t < seqLen; t += 64u) {
-    let kOff4: u32 = kvBase4 + t * ${headDim4}u;
-    var dotVal: f32 = 0.0;
-    for (var d: u32 = 0u; d < ${headDim4}u; d++) {
-      let kp = kCache[kOff4 + d];
-      dotVal += dot(qSmem[d], vec4<f32>(unpack2x16float(kp.x), unpack2x16float(kp.y)));
+  var runningMax: f32 = -1e30;
+  var runningSum: f32 = 0.0;
+  var acc: vec4<f32> = vec4<f32>(0.0);
+
+  for (var tileBase: u32 = 0u; tileBase < seqLen; tileBase += 256u) {
+    let t: u32 = tileBase + tid;
+    let tileLen: u32 = min(256u, seqLen - tileBase);
+    var sc: f32 = -1e30;
+    if (t < seqLen) {
+      let kOff4: u32 = kvBase4 + t * ${headDim4}u;
+      var dotVal: f32 = 0.0;
+      for (var d: u32 = 0u; d < ${headDim4}u; d++) {
+        let kp = kCache[kOff4 + d];
+        dotVal += dot(qSmem[d], vec4<f32>(unpack2x16float(kp.x), unpack2x16float(kp.y)));
+      }
+      sc = dotVal * ${attnScale};
     }
-    let sc: f32 = dotVal * ${attnScale};
-    scores[t] = sc;
-    localMax = max(localMax, sc);
-  }
-  let sgMax: f32 = subgroupMax(localMax);
-  if (sgLane == 0u) { sgPart[sgId] = sgMax; }
-  workgroupBarrier();
-  var maxScore: f32 = -1e30;
-  for (var s: u32 = 0u; s < numSg; s++) { maxScore = max(maxScore, sgPart[s]); }
 
-  var localSum: f32 = 0.0;
-  for (var t: u32 = tid; t < seqLen; t += 64u) {
-    let e: f32 = exp(scores[t] - maxScore);
-    scores[t] = e;
-    localSum += e;
-  }
-  let sgSum: f32 = subgroupAdd(localSum);
-  if (sgLane == 0u) { sgPart[sgId] = sgSum; }
-  workgroupBarrier();
-  var sumExp: f32 = 0.0;
-  for (var s: u32 = 0u; s < numSg; s++) { sumExp += sgPart[s]; }
-  let invSum: f32 = 1.0 / sumExp;
+    let sgMax: f32 = subgroupMax(sc);
+    if (sgLane == 0u) { sgMaxPart[sgId] = sgMax; }
+    workgroupBarrier();
+    var tileMax: f32 = -1e30;
+    for (var s: u32 = 0u; s < numSg; s++) { tileMax = max(tileMax, sgMaxPart[s]); }
 
+    let newMax: f32 = max(runningMax, tileMax);
+    let alpha: f32 = exp(runningMax - newMax);
+    let p: f32 = select(0.0, exp(sc - newMax), t < seqLen);
+    scores[tid] = p;
+
+    let sgSum: f32 = subgroupAdd(p);
+    if (sgLane == 0u) { sgSumPart[sgId] = sgSum; }
+    workgroupBarrier();
+    var tileSum: f32 = 0.0;
+    for (var s: u32 = 0u; s < numSg; s++) { tileSum += sgSumPart[s]; }
+
+    runningSum = runningSum * alpha + tileSum;
+    runningMax = newMax;
+
+    acc = acc * alpha;
+    for (var j: u32 = tLane; j < tileLen; j += ${tStride}u) {
+      let vp = vCache[kvBase4 + (tileBase + j) * ${headDim4}u + dIdx];
+      acc += scores[j] * vec4<f32>(unpack2x16float(vp.x), unpack2x16float(vp.y));
+    }
+    workgroupBarrier();
+  }
+
+  vAccSmem[tid] = acc;
+  workgroupBarrier();
   if (tid < ${headDim4}u) {
-    var acc: vec4<f32> = vec4<f32>(0.0);
-    for (var t: u32 = 0u; t < seqLen; t++) {
-      let vp = vCache[kvBase4 + t * ${headDim4}u + tid];
-      acc += (scores[t] * invSum) * vec4<f32>(unpack2x16float(vp.x), unpack2x16float(vp.y));
+    var total: vec4<f32> = vec4<f32>(0.0);
+    for (var lane: u32 = 0u; lane < ${tStride}u; lane++) {
+      total += vAccSmem[lane * ${headDim4}u + tid];
     }
-    outAttn[qBase4 + tid] = acc;
+    outAttn[qBase4 + tid] = total / runningSum;
   }
 }`;
     return wrapCustomIR(
       "GQA_ATTN_DECODE",
-      [64, 1, 1],
+      [256, 1, 1],
       wgsl,
       ["HOIST_SMEM_METADATA", "PACK_F16_KVCACHE", "SUBGROUP_REDUCE", "VECTORIZE_VEC4"],
-      [`GQA.f16kv.subgroup heads=${nHeads}/${nKvHeads}, headDim=${headDim}, maxSeq=${maxSeq} (2 barriers)`],
+      [`GQA.f16kv.flash256.subgroup heads=${nHeads}/${nKvHeads}, headDim=${headDim}, maxSeq=${maxSeq} (${tStride}x parallel V, O(1) smem)`],
     );
   }
   const kvElemType = packF16Kv ? ("vec2<u32>" as const) : ("vec4<f32>" as const);
@@ -401,7 +422,7 @@ fn main(
     ],
     locals: [
       { name: "qSmem", elemType: "vec4<f32>", count: headDim4 },
-      { name: "scores", elemType: "f32", count: maxSeq },
+      { name: "scores", elemType: "f32", count: 64 },
       { name: "smem", elemType: "f32", count: 64 },
     ],
     appliedPasses: passes,
@@ -414,105 +435,110 @@ fn main(
       { op: "LET", dst: "kvBase4", type: "u32", expr: `kvH * ${maxSeq}u * ${headDim4}u` },
       { op: "IF", cond: `tid < ${headDim4}u`, body: [{ op: "ASSIGN", lhs: "qSmem[tid]", rhs: "qBuf[qBase4 + tid]" }] },
       { op: "BARRIER" },
-      { op: "VAR", dst: "localMax", type: "f32", init: "-1e30" },
+      { op: "VAR", dst: "runningMax", type: "f32", init: "-1e30" },
+      { op: "VAR", dst: "runningSum", type: "f32", init: "0.0" },
+      { op: "VAR", dst: "acc", type: "vec4<f32>", init: "vec4<f32>(0.0)" },
       {
         op: "FOR",
-        iter: "t",
-        init: "tid",
-        cond: "t < seqLen",
-        step: "t += 64u",
+        iter: "tileBase",
+        init: "0u",
+        cond: "tileBase < seqLen",
+        step: "tileBase += 64u",
         body: [
-          { op: "LET", dst: "kOff4", type: "u32", expr: `kvBase4 + t * ${headDim4}u` },
-          { op: "VAR", dst: "dotVal", type: "f32", init: "0.0" },
+          { op: "LET", dst: "t", type: "u32", expr: "tileBase + tid" },
+          { op: "LET", dst: "tileLen", type: "u32", expr: "min(64u, seqLen - tileBase)" },
+          { op: "VAR", dst: "sc", type: "f32", init: "-1e30" },
+          {
+            op: "IF",
+            cond: "t < seqLen",
+            body: [
+              { op: "LET", dst: "kOff4", type: "u32", expr: `kvBase4 + t * ${headDim4}u` },
+              { op: "VAR", dst: "dotVal", type: "f32", init: "0.0" },
+              {
+                op: "FOR",
+                iter: "d",
+                init: "0u",
+                cond: `d < ${headDim4}u`,
+                step: "d++",
+                body: packF16Kv
+                  ? [
+                      { op: "LET", dst: "kp", type: "vec2<u32>", expr: "kCache[kOff4 + d]" },
+                      {
+                        op: "ASSIGN",
+                        lhs: "dotVal",
+                        rhs: "dot(qSmem[d], vec4<f32>(unpack2x16float(kp.x), unpack2x16float(kp.y)))",
+                        compound: "+=",
+                      },
+                    ]
+                  : [{ op: "ASSIGN", lhs: "dotVal", rhs: "dot(qSmem[d], kCache[kOff4 + d])", compound: "+=" }],
+              },
+              { op: "ASSIGN", lhs: "sc", rhs: `dotVal * ${attnScale}` },
+            ],
+          },
+          { op: "ASSIGN", lhs: "smem[tid]", rhs: "sc" },
+          { op: "BARRIER" },
           {
             op: "FOR",
-            iter: "d",
-            init: "0u",
-            cond: `d < ${headDim4}u`,
-            step: "d++",
-            body: packF16Kv
-              ? [
-                  { op: "LET", dst: "kp", type: "vec2<u32>", expr: "kCache[kOff4 + d]" },
-                  {
-                    op: "ASSIGN",
-                    lhs: "dotVal",
-                    rhs: "dot(qSmem[d], vec4<f32>(unpack2x16float(kp.x), unpack2x16float(kp.y)))",
-                    compound: "+=",
-                  },
-                ]
-              : [{ op: "ASSIGN", lhs: "dotVal", rhs: "dot(qSmem[d], kCache[kOff4 + d])", compound: "+=" }],
+            iter: "st",
+            init: "32u",
+            cond: "st > 0u",
+            step: "st >>= 1u",
+            body: [
+              { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "max(smem[tid], smem[tid + st])" }] },
+              { op: "BARRIER" },
+            ],
           },
-          { op: "LET", dst: "sc", type: "f32", expr: `dotVal * ${attnScale}` },
-          { op: "ASSIGN", lhs: "scores[t]", rhs: "sc" },
-          { op: "ASSIGN", lhs: "localMax", rhs: "max(localMax, sc)" },
-        ],
-      },
-      { op: "ASSIGN", lhs: "smem[tid]", rhs: "localMax" },
-      { op: "BARRIER" },
-      {
-        op: "FOR",
-        iter: "st",
-        init: "32u",
-        cond: "st > 0u",
-        step: "st >>= 1u",
-        body: [
-          { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "max(smem[tid], smem[tid + st])" }] },
+          { op: "LET", dst: "newMax", type: "f32", expr: "max(runningMax, smem[0])" },
+          { op: "LET", dst: "alpha", type: "f32", expr: "exp(runningMax - newMax)" },
+          { op: "LET", dst: "p", type: "f32", expr: "select(0.0, exp(sc - newMax), t < seqLen)" },
+          { op: "ASSIGN", lhs: "scores[tid]", rhs: "p" },
+          { op: "ASSIGN", lhs: "smem[tid]", rhs: "p" },
+          { op: "BARRIER" },
+          {
+            op: "FOR",
+            iter: "st",
+            init: "32u",
+            cond: "st > 0u",
+            step: "st >>= 1u",
+            body: [
+              { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "smem[tid + st]", compound: "+=" }] },
+              { op: "BARRIER" },
+            ],
+          },
+          { op: "ASSIGN", lhs: "runningSum", rhs: "runningSum * alpha + smem[0]" },
+          { op: "ASSIGN", lhs: "runningMax", rhs: "newMax" },
+          {
+            op: "IF",
+            cond: `tid < ${headDim4}u`,
+            body: [
+              { op: "ASSIGN", lhs: "acc", rhs: "acc * alpha" },
+              {
+                op: "FOR",
+                iter: "j",
+                init: "0u",
+                cond: "j < tileLen",
+                step: "j++",
+                body: packF16Kv
+                  ? [
+                      { op: "LET", dst: "vp", type: "vec2<u32>", expr: `vCache[kvBase4 + (tileBase + j) * ${headDim4}u + tid]` },
+                      {
+                        op: "ASSIGN",
+                        lhs: "acc",
+                        rhs: "scores[j] * vec4<f32>(unpack2x16float(vp.x), unpack2x16float(vp.y))",
+                        compound: "+=",
+                      },
+                    ]
+                  : [{ op: "ASSIGN", lhs: "acc", rhs: `scores[j] * vCache[kvBase4 + (tileBase + j) * ${headDim4}u + tid]`, compound: "+=" }],
+              },
+            ],
+          },
           { op: "BARRIER" },
         ],
       },
-      { op: "LET", dst: "maxScore", type: "f32", expr: "smem[0]" },
-      { op: "VAR", dst: "localSum", type: "f32", init: "0.0" },
-      {
-        op: "FOR",
-        iter: "t",
-        init: "tid",
-        cond: "t < seqLen",
-        step: "t += 64u",
-        body: [
-          { op: "LET", dst: "e", type: "f32", expr: "exp(scores[t] - maxScore)" },
-          { op: "ASSIGN", lhs: "scores[t]", rhs: "e" },
-          { op: "ASSIGN", lhs: "localSum", rhs: "e", compound: "+=" },
-        ],
-      },
-      { op: "ASSIGN", lhs: "smem[tid]", rhs: "localSum" },
-      { op: "BARRIER" },
-      {
-        op: "FOR",
-        iter: "st",
-        init: "32u",
-        cond: "st > 0u",
-        step: "st >>= 1u",
-        body: [
-          { op: "IF", cond: "tid < st", body: [{ op: "ASSIGN", lhs: "smem[tid]", rhs: "smem[tid + st]", compound: "+=" }] },
-          { op: "BARRIER" },
-        ],
-      },
-      { op: "LET", dst: "invSum", type: "f32", expr: "1.0 / smem[0]" },
       {
         op: "IF",
         cond: `tid < ${headDim4}u`,
-        body: [
-          { op: "VAR", dst: "acc", type: "vec4<f32>", init: "vec4<f32>(0.0)" },
-          {
-            op: "FOR",
-            iter: "t",
-            init: "0u",
-            cond: "t < seqLen",
-            step: "t++",
-            body: packF16Kv
-              ? [
-                  { op: "LET", dst: "vp", type: "vec2<u32>", expr: `vCache[kvBase4 + t * ${headDim4}u + tid]` },
-                  {
-                    op: "ASSIGN",
-                    lhs: "acc",
-                    rhs: "(scores[t] * invSum) * vec4<f32>(unpack2x16float(vp.x), unpack2x16float(vp.y))",
-                    compound: "+=",
-                  },
-                ]
-              : [{ op: "ASSIGN", lhs: "acc", rhs: `(scores[t] * invSum) * vCache[kvBase4 + t * ${headDim4}u + tid]`, compound: "+=" }],
-          },
-          { op: "ASSIGN", lhs: "outAttn[qBase4 + tid]", rhs: "acc" },
-        ],
+        body: [{ op: "ASSIGN", lhs: "outAttn[qBase4 + tid]", rhs: "acc / runningSum" }],
       },
     ],
   });

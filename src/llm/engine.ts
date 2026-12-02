@@ -334,7 +334,7 @@ export class LlmEngine {
   static async fromGgufSource(
     source: GgufSource,
     ctx: RuntimeContext,
-    maxSeq = 1024,
+    maxSeq = 4096,
     onProgress?: (pct: number, msg: string) => void,
   ): Promise<LlmEngine> {
     onProgress?.(2, "PARSING GGUF HEADER...");
@@ -551,7 +551,7 @@ export class LlmEngine {
   static async fromGgufBytes(
     bytes: Uint8Array,
     ctx: RuntimeContext,
-    maxSeq = 1024,
+    maxSeq = 4096,
     onProgress?: (pct: number, msg: string) => void,
   ): Promise<LlmEngine> {
     return LlmEngine.fromGgufSource(createMemoryGgufSource(bytes), ctx, maxSeq, onProgress);
@@ -878,7 +878,7 @@ export class LlmEngine {
       onToken?: (trace: LlmTokenTrace) => void;
     } = {},
   ): Promise<{ text: string; tokens: number[]; prefillMs: number; decodeTokPerSec: number }> {
-    const maxNew = options.maxNewTokens ?? 256;
+    const requestedMaxNew = options.maxNewTokens ?? 2048;
     const profileEvery = options.profileEvery ?? 0;
     const enableThinking = options.enableThinking ?? true;
 
@@ -892,6 +892,8 @@ export class LlmEngine {
       lastTrace = await this.forwardToken(promptIds[i]!, false);
     }
     const prefillMs = performance.now() - tPrefill0;
+
+    const maxNew = Math.min(requestedMaxNew, Math.max(0, this.config.maxSeq - this.pos - 1));
 
     const generated: number[] = [];
     const tDec0 = performance.now();

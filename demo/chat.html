@@ -580,6 +580,12 @@
             <option value="granite">GRANITE-3.1-1B · MOE 32×8 · 0.8 GB</option>
             <option value="olmoe">OLMOE-1B-7B · MOE 64×8 · 3.9 GB</option>
           </select>
+          <select id="max-tok-select" aria-label="Max output tokens">
+            <option value="512">MAX 512 TOK</option>
+            <option value="1024">MAX 1024 TOK</option>
+            <option value="2048" selected>MAX 2048 TOK</option>
+            <option value="4096">MAX 4096 TOK</option>
+          </select>
           <button id="btn-clear">CLEAR</button>
         </div>
       </header>
@@ -636,7 +642,7 @@
                 <div class="led-bar" id="led-prefill"></div>
               </div>
               <div class="meter">
-                <div class="meter-label">KV SEQ POS</div>
+                <div class="meter-label">KV SEQ / 4096</div>
                 <div class="meter-val" id="m-pos">0</div>
                 <div class="led-bar" id="led-pos"></div>
               </div>

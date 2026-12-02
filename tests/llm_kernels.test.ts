@@ -15,6 +15,7 @@ import {
   buildQkRopeKvWriteWGSL,
   buildRmsNormWGSL,
   buildSwiGluWGSL,
+  compileGqaDecodeIR,
 } from "../src/llm/kernels.js";
 
 function makeDeterministicQ4(rows: number, inDim: number, isQ4_1: boolean) {
@@ -311,6 +312,98 @@ describe("LLM & MoE WebGPU kernels", () => {
     expect(gotTok[0]).toBe(777);
 
     for (const b of bufs) ctx.bufferPool.release(b);
+    expect(ctx.bufferPool.getStats().activeBuffers).toBe(0);
+  });
+
+  it("Multi-tile FlashDecoding GQA (maxSeq=4096, seqLen=300, packed f16 KV) matches CPU reference", async () => {
+    const ctx = await initWebGPU({ enableTimestamps: false });
+    const nHeads = 4;
+    const nKvHeads = 2;
+    const headDim = 64;
+    const maxSeq = 4096;
+    const seqLen = 300; // spans multiple 64- and 256-token tiles
+    const attnScale = 1 / Math.sqrt(headDim);
+
+    const q = new Float32Array(nHeads * headDim);
+    for (let i = 0; i < q.length; i++) q[i] = Math.sin(i * 0.37) * 0.7;
+
+    // Pack f16 K and V caches [nKvHeads, maxSeq, headDim] -> Uint16Array (reinterpreted as u32)
+    const kvElems = nKvHeads * maxSeq * headDim;
+    const kF16 = new Uint16Array(kvElems);
+    const vF16 = new Uint16Array(kvElems);
+    const kRef = new Float32Array(kvElems);
+    const vRef = new Float32Array(kvElems);
+    for (let kvH = 0; kvH < nKvHeads; kvH++) {
+      for (let t = 0; t < seqLen; t++) {
+        for (let d = 0; d < headDim; d++) {
+          const idx = (kvH * maxSeq + t) * headDim + d;
+          const kf = Math.cos((t * 17 + d * 3 + kvH * 11) * 0.13) * 0.6;
+          const vf = Math.sin((t * 11 + d * 5 + kvH * 7) * 0.19) * 0.8;
+          kF16[idx] = f32ToF16(kf);
+          vF16[idx] = f32ToF16(vf);
+          kRef[idx] = f16ToF32(kF16[idx]!);
+          vRef[idx] = f16ToF32(vF16[idx]!);
+        }
+      }
+    }
+
+    // Exact CPU reference
+    const cpuOut = new Float32Array(nHeads * headDim);
+    for (let h = 0; h < nHeads; h++) {
+      const kvH = Math.floor(h / (nHeads / nKvHeads));
+      const scores = new Float32Array(seqLen);
+      let maxS = -Infinity;
+      for (let t = 0; t < seqLen; t++) {
+        let dot = 0;
+        for (let d = 0; d < headDim; d++) {
+          dot += q[h * headDim + d]! * kRef[(kvH * maxSeq + t) * headDim + d]!;
+        }
+        scores[t] = dot * attnScale;
+        if (scores[t]! > maxS) maxS = scores[t]!;
+      }
+      let sumE = 0;
+      for (let t = 0; t < seqLen; t++) {
+        scores[t] = Math.exp(scores[t]! - maxS);
+        sumE += scores[t]!;
+      }
+      for (let d = 0; d < headDim; d++) {
+        let acc = 0;
+        for (let t = 0; t < seqLen; t++) {
+          acc += (scores[t]! / sumE) * vRef[(kvH * maxSeq + t) * headDim + d]!;
+        }
+        cpuOut[h * headDim + d] = acc;
+      }
+    }
+
+    const qB = ctx.bufferPool.acquireStorage(q.byteLength);
+    const kCacheB = ctx.bufferPool.acquireStorage(kF16.byteLength);
+    const vCacheB = ctx.bufferPool.acquireStorage(vF16.byteLength);
+    const posB = ctx.bufferPool.acquireStorage(4);
+    const outB = ctx.bufferPool.acquireStorage(q.byteLength);
+
+    ctx.bufferPool.upload(qB, q);
+    ctx.bufferPool.upload(kCacheB, new Uint32Array(kF16.buffer));
+    ctx.bufferPool.upload(vCacheB, new Uint32Array(vF16.buffer));
+    ctx.bufferPool.upload(posB, new Uint32Array([seqLen - 1]));
+
+    // Test both subgroup fast path (if supported) and fallback tree-reduce path
+    const modes = ctx.hasSubgroups ? [true, false] : [false];
+    for (const hasSubgroups of modes) {
+      const ir = compileGqaDecodeIR(nHeads, nKvHeads, headDim, maxSeq, attnScale, true, { hasSubgroups });
+      await ctx.executor.runBatch([
+        { key: ir.wgsl, wgsl: ir.wgsl, buffers: [outB, qB, kCacheB, vCacheB, posB], workgroups: [nHeads, 1, 1] },
+      ]);
+      const got = await ctx.bufferPool.readFloat32(outB, nHeads * headDim);
+      for (let i = 0; i < got.length; i++) {
+        expect(Math.abs(got[i]! - cpuOut[i]!)).toBeLessThan(1e-4);
+      }
+    }
+
+    ctx.bufferPool.release(qB);
+    ctx.bufferPool.release(kCacheB);
+    ctx.bufferPool.release(vCacheB);
+    ctx.bufferPool.release(posB);
+    ctx.bufferPool.release(outB);
     expect(ctx.bufferPool.getStats().activeBuffers).toBe(0);
   });
 });

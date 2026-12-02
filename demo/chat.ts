@@ -43,6 +43,7 @@ const bootMsg = $<HTMLSpanElement>("boot-msg");
 const bootModelTag = $<HTMLSpanElement>("boot-model-tag");
 
 const modelSelect = $<HTMLSelectElement>("model-select");
+const maxTokSelect = $<HTMLSelectElement>("max-tok-select");
 const btnClear = $<HTMLButtonElement>("btn-clear");
 const chatLog = $<HTMLDivElement>("chat-log");
 const chatForm = $<HTMLFormElement>("chat-form");
@@ -303,7 +304,7 @@ async function loadModel(modelId: ModelId): Promise<void> {
     setBootStep(1, "done", `${fileGiB} GiB`);
 
     setBootStep(2, "active", "STREAMING");
-    engine = await LlmEngine.fromGgufSource(source, ctx, 1024, (pct, msg) => {
+    engine = await LlmEngine.fromGgufSource(source, ctx, 4096, (pct, msg) => {
       setBootProgress(12 + pct * 0.82, msg);
       setBootStep(2, "active", `${Math.round(pct)}%`);
     });
@@ -389,8 +390,14 @@ async function sendPrompt(prompt: string): Promise<void> {
 
   try {
     engine.resetConversation();
-    const formatted = engine.tokenizer.formatChat(history);
-    const promptIds = engine.tokenizer.encode(formatted);
+    let formatted = engine.tokenizer.formatChat(history);
+    let promptIds = engine.tokenizer.encode(formatted);
+    const maxPromptBudget = engine.config.maxSeq - 32;
+    while (promptIds.length > maxPromptBudget && history.length > 1) {
+      history.splice(0, history.length > 2 ? 2 : 1);
+      formatted = engine.tokenizer.formatChat(history);
+      promptIds = engine.tokenizer.encode(formatted);
+    }
 
     const tPrefill0 = performance.now();
     let lastTrace!: LlmTokenTrace;
@@ -402,7 +409,8 @@ async function sendPrompt(prompt: string): Promise<void> {
     setLeds(ledPrefill, Math.min(1, 300 / Math.max(prefillMs, 1)));
 
     const generatedIds: number[] = [];
-    const maxNew = 256;
+    const requestedMaxNew = Number.parseInt(maxTokSelect.value, 10) || 2048;
+    const maxNew = Math.min(requestedMaxNew, Math.max(0, engine.config.maxSeq - engine.seqPos - 1));
     let nextId = lastTrace.tokenId;
     const tDec0 = performance.now();
     let lastGpuMs = 0;
