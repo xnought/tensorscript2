@@ -82,24 +82,36 @@ export function decodeSafetensorF32(raw: Uint8Array, info: SafetensorInfo): Floa
 }
 
 /**
- * Pack an F16 or F32 2D weight `[outDim, inDim]` into `Uint32Array` of f16x2 pairs
- * (`inDim` must be even; if odd, pads 1 zero per row).
+ * Pack an F16 or F32 2D weight `[outDim, inDim]` into `Uint32Array` of f16x2 pairs.
+ * Each row starts on a clean `u32` boundary (`kPairs = ceil(inDim / 2)`).
  */
 export function packLinearF16U32(raw: Uint8Array, info: SafetensorInfo): Uint32Array {
-  const count = info.shape.reduce((a, b) => a * b, 1);
-  const u32Count = Math.ceil(count / 2);
+  const inDim = info.shape[info.shape.length - 1] ?? 0;
+  const rows = info.shape.reduce((a, b) => a * b, 1) / Math.max(1, inDim);
+  const kPairs = Math.ceil(inDim / 2);
+  const out = new Uint32Array(rows * kPairs);
+
   if (info.dtype === "F16") {
-    const out = new Uint32Array(u32Count);
-    const outBytes = new Uint8Array(out.buffer);
-    outBytes.set(raw.subarray(0, count * 2));
+    if (inDim % 2 === 0) {
+      new Uint8Array(out.buffer).set(raw.subarray(0, rows * inDim * 2));
+      return out;
+    }
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const dstU16 = new Uint16Array(out.buffer);
+    for (let r = 0; r < rows; r++) {
+      const dstOff = r * kPairs * 2;
+      const srcOff = r * inDim;
+      for (let c = 0; c < inDim; c++) dstU16[dstOff + c] = dv.getUint16((srcOff + c) * 2, true);
+    }
     return out;
   }
   if (info.dtype === "F32") {
     const f32 = decodeSafetensorF32(raw, info);
-    const out = new Uint32Array(u32Count);
-    const outU16 = new Uint16Array(out.buffer);
-    for (let i = 0; i < count; i++) {
-      outU16[i] = f32ToF16(f32[i]!);
+    const dstU16 = new Uint16Array(out.buffer);
+    for (let r = 0; r < rows; r++) {
+      const dstOff = r * kPairs * 2;
+      const srcOff = r * inDim;
+      for (let c = 0; c < inDim; c++) dstU16[dstOff + c] = f32ToF16(f32[srcOff + c]!);
     }
     return out;
   }

@@ -65,7 +65,6 @@ export interface KernelIR {
   readonly bindings: readonly KBinding[];
   readonly locals: readonly KLocal[];
   readonly usesQ4Helper?: boolean;
-  readonly usesUnpackF16?: boolean;
   readonly usesSubgroups?: boolean;
   readonly body: readonly KStmt[];
   readonly appliedPasses: readonly KPassName[];
@@ -95,7 +94,6 @@ export function optimizeKernelIR(ir: KernelIR, opts: KernelOptOptions = {}): Ker
   let wgSize: [number, number, number] = [...ir.workgroupSize];
   let locals = [...ir.locals];
   let usesQ4Helper = ir.usesQ4Helper ?? false;
-  let usesUnpackF16 = ir.usesUnpackF16 ?? false;
   let usesSubgroups = ir.usesSubgroups ?? false;
 
   const hasVec4 = ir.bindings.some((b) => b.elemType === "vec4<f32>" || b.elemType === "vec4<u32>");
@@ -104,7 +102,6 @@ export function optimizeKernelIR(ir: KernelIR, opts: KernelOptOptions = {}): Ker
   const newBody: KStmt[] = ir.body.map((stmt) => {
     if (stmt.op === "Q4_GEMV_CORE") {
       usesQ4Helper = true;
-      usesUnpackF16 = true;
       passes.add("PACK_F16_SCALES");
       passes.add("REGISTER_BLOCK_2ROWS");
       if (stmt.addResidualScale !== 0) passes.add("FUSE_RESIDUAL_ADD");
@@ -124,7 +121,6 @@ export function optimizeKernelIR(ir: KernelIR, opts: KernelOptOptions = {}): Ker
     }
     if (stmt.op === "Q4_MOE_GATE_UP_CORE") {
       usesQ4Helper = true;
-      usesUnpackF16 = true;
       passes.add("PACK_F16_SCALES");
       passes.add("FUSE_GATE_UP_SWIGLU");
       passes.add("REGISTER_BLOCK_2ROWS");
@@ -147,7 +143,6 @@ export function optimizeKernelIR(ir: KernelIR, opts: KernelOptOptions = {}): Ker
     }
     if (stmt.op === "Q4_MOE_DOWN_CORE") {
       usesQ4Helper = true;
-      usesUnpackF16 = true;
       passes.add("PACK_F16_SCALES");
       passes.add("REGISTER_BLOCK_2ROWS");
       passes.add("HOIST_SMEM_METADATA");
@@ -182,7 +177,6 @@ export function optimizeKernelIR(ir: KernelIR, opts: KernelOptOptions = {}): Ker
     workgroupSize: wgSize,
     locals,
     usesQ4Helper,
-    usesUnpackF16,
     usesSubgroups,
     body: newBody,
     appliedPasses: Array.from(passes),

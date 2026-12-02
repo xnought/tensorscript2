@@ -74,8 +74,8 @@ export async function initWebGPU(options: InitOptions = {}): Promise<RuntimeCont
       requiredFeatures.push("shader-f16");
     }
     // Only enable subgroup shuffle-down reductions when hardware guarantees >= 16-lane subgroups
-    // (Apple Metal = 32, NVIDIA = 32, AMD = 32/64; safely falls back to smem tree on 4/8-lane GPUs).
-    const minSg = (adapter.info as { subgroupMinSize?: number } | undefined)?.subgroupMinSize ?? 32;
+    // (Apple Metal = 32, NVIDIA = 32, AMD = 32/64; safely falls back to smem tree on 4/8-lane or unknown GPUs).
+    const minSg = (adapter.info as { subgroupMinSize?: number } | undefined)?.subgroupMinSize ?? 0;
     if (adapter.features.has("subgroups" as GPUFeatureName) && minSg >= 16) {
       requiredFeatures.push("subgroups" as GPUFeatureName);
     }

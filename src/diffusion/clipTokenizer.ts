@@ -35,7 +35,6 @@ export interface ClipTokenized {
 
 export class ClipTokenizer {
   private readonly encoder: Map<string, number>;
-  private readonly decoder: Map<number, string>;
   private readonly bpeRanks: Map<string, number>;
   private readonly cache = new Map<string, string[]>();
 
@@ -47,10 +46,8 @@ export class ClipTokenizer {
   constructor(vocabJson: Record<string, number>, mergesText: string, padId = 0) {
     this.padId = padId;
     this.encoder = new Map<string, number>();
-    this.decoder = new Map<number, string>();
     for (const [tok, id] of Object.entries(vocabJson)) {
       this.encoder.set(tok, id);
-      this.decoder.set(id, tok);
     }
 
     this.bpeRanks = new Map<string, number>();

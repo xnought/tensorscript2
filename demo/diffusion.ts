@@ -48,6 +48,13 @@ async function openRangeSource(localUrl: string, remoteUrl: string): Promise<Ggu
   return createUrlGgufSource(url);
 }
 
+// Reusable offscreen 16×16 canvas & 64×64 ImageData (zero per-hover/per-frame allocations!)
+const hmTmpCanvas = document.createElement("canvas");
+hmTmpCanvas.width = 16;
+hmTmpCanvas.height = 16;
+const hmTmpCtx = hmTmpCanvas.getContext("2d")!;
+const hmTmpImg = hmTmpCtx.createImageData(16, 16);
+
 /** Render a 64×64×4 NHWC latent (or predicted noise) tensor into a 64×64 canvas. */
 function renderLatent4Ch(canvas: HTMLCanvasElement, data: Float32Array, scale = 0.22) {
   const ctx2d = canvas.getContext("2d")!;
@@ -86,16 +93,16 @@ function renderLatent4Ch(canvas: HTMLCanvasElement, data: Float32Array, scale = 
   ctx2d.putImageData(img, 0, 0);
 }
 
-/** Render a 16×16 token cross-attention map onto both the 64×64 inspector and 512×512 overlay. */
+/** Render a 16×16 token cross-attention map onto the 64×64 inspector and optional 512×512 overlay. */
 function renderAttentionHeatmap(
-  overlayCanvas: HTMLCanvasElement,
+  overlayCanvas: HTMLCanvasElement | null,
   miniCanvas: HTMLCanvasElement,
   map16: Float32Array,
   tokIdx: number | null,
 ) {
-  const oCtx = overlayCanvas.getContext("2d")!;
+  const oCtx = overlayCanvas ? overlayCanvas.getContext("2d")! : null;
   const mCtx = miniCanvas.getContext("2d")!;
-  oCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+  if (oCtx && overlayCanvas) oCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
   if (tokIdx === null) {
     mCtx.fillStyle = "#030705";
@@ -113,37 +120,29 @@ function renderAttentionHeatmap(
   }
   const span = Math.max(1e-6, maxV - minV);
 
-  // Draw 16×16 offscreen canvas then smoothly upscale to 512×512 and 64×64
-  const tmp = document.createElement("canvas");
-  tmp.width = 16;
-  tmp.height = 16;
-  const tCtx = tmp.getContext("2d")!;
-  const img = tCtx.createImageData(16, 16);
   for (let i = 0; i < 256; i++) {
     const t = Math.pow(Math.max(0, Math.min(1, ((map16[off + i] ?? 0) - minV) / span)), 0.85);
-    // Phosphor green -> amber -> bright white thermal ramp
-    const r = Math.round(Math.min(255, t * 1.6 * 255));
-    const g = Math.round(Math.min(255, Math.pow(t, 0.7) * 240));
-    const b = Math.round(Math.max(0, (t - 0.65) * 2.8 * 255));
-    img.data[i * 4 + 0] = r;
-    img.data[i * 4 + 1] = g;
-    img.data[i * 4 + 2] = b;
-    img.data[i * 4 + 3] = Math.round(t * 235);
+    hmTmpImg.data[i * 4 + 0] = Math.round(Math.min(255, t * 1.6 * 255));
+    hmTmpImg.data[i * 4 + 1] = Math.round(Math.min(255, Math.pow(t, 0.7) * 240));
+    hmTmpImg.data[i * 4 + 2] = Math.round(Math.max(0, (t - 0.65) * 2.8 * 255));
+    hmTmpImg.data[i * 4 + 3] = Math.round(t * 235);
   }
-  tCtx.putImageData(img, 0, 0);
+  hmTmpCtx.putImageData(hmTmpImg, 0, 0);
 
-  oCtx.imageSmoothingEnabled = true;
-  oCtx.drawImage(tmp, 0, 0, overlayCanvas.width, overlayCanvas.height);
+  if (oCtx && overlayCanvas) {
+    oCtx.imageSmoothingEnabled = true;
+    oCtx.drawImage(hmTmpCanvas, 0, 0, overlayCanvas.width, overlayCanvas.height);
+  }
 
   mCtx.fillStyle = "#030705";
   mCtx.fillRect(0, 0, miniCanvas.width, miniCanvas.height);
   mCtx.imageSmoothingEnabled = false;
-  mCtx.drawImage(tmp, 0, 0, miniCanvas.width, miniCanvas.height);
+  mCtx.drawImage(hmTmpCanvas, 0, 0, miniCanvas.width, miniCanvas.height);
 }
 
 function drawRgba(canvas: HTMLCanvasElement, rgba: Uint8ClampedArray) {
   const ctx2d = canvas.getContext("2d")!;
-  const img = new ImageData(new Uint8ClampedArray(rgba), 512, 512);
+  const img = new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, 512, 512);
   ctx2d.putImageData(img, 0, 0);
 }
 
@@ -156,8 +155,25 @@ let trajMode: "zt" | "x0" = "zt";
 let animTimer: number | null = null;
 let liveTypingEnabled = true;
 let isGenerating = false;
-let pendingLivePrompt: string | null = null;
+let pendingRequest: { prompt: string; isLiveTyping: boolean } | null = null;
 let debounceTimer: number | null = null;
+
+function getSelectedStep(): DiffusionStepInternals | null {
+  if (!lastResult || lastResult.stepHistory.length === 0) return null;
+  const idx = Math.max(0, Math.min(selectedStepIdx, lastResult.stepHistory.length - 1));
+  return lastResult.stepHistory[idx]!;
+}
+
+function updateActiveHighlights() {
+  const chips = $("token-chips").children;
+  for (let i = 0; i < chips.length; i++) {
+    chips[i]!.classList.toggle("active", pinnedTokenIdx === i);
+  }
+  const thumbs = $("filmstrip").children;
+  for (let i = 0; i < thumbs.length; i++) {
+    thumbs[i]!.classList.toggle("active", selectedStepIdx === i);
+  }
+}
 
 function stopTrajectoryAnim() {
   if (animTimer !== null) {
@@ -169,7 +185,7 @@ function stopTrajectoryAnim() {
 }
 
 function toggleTrajectoryAnim() {
-  if (!lastResult || lastResult.stepHistory.length <= 1) return;
+  if (isGenerating || !lastResult || lastResult.stepHistory.length <= 1) return;
   if (animTimer !== null) {
     stopTrajectoryAnim();
     return;
@@ -177,15 +193,15 @@ function toggleTrajectoryAnim() {
   $("btn-play-traj").textContent = "■ STOP";
   selectedStepIdx = 0;
   inspectStep(lastResult.stepHistory[0]!);
-  renderTokensAndFilmstrip(lastResult);
+  updateActiveHighlights();
   animTimer = window.setInterval(() => {
-    if (!lastResult || lastResult.stepHistory.length === 0) {
+    if (isGenerating || !lastResult || lastResult.stepHistory.length <= 1) {
       stopTrajectoryAnim();
       return;
     }
     selectedStepIdx = (selectedStepIdx + 1) % lastResult.stepHistory.length;
     inspectStep(lastResult.stepHistory[selectedStepIdx]!);
-    renderTokensAndFilmstrip(lastResult);
+    updateActiveHighlights();
   }, 420);
 }
 
@@ -251,12 +267,7 @@ function inspectStep(step: DiffusionStepInternals) {
     $("attn-tok-label").textContent = `ATTN: "${label}"`;
     // Always show the best content token in the mini 64×64 inspector even if main overlay is off!
     if (pinnedTokenIdx === null) {
-      renderAttentionHeatmap(
-        document.createElement("canvas"),
-        $<HTMLCanvasElement>("attn-canvas"),
-        step.crossAttnMap16,
-        tokIdx,
-      );
+      renderAttentionHeatmap(null, $<HTMLCanvasElement>("attn-canvas"), step.crossAttnMap16, tokIdx);
     }
   }
 }
@@ -280,28 +291,30 @@ function renderTokensAndFilmstrip(res: DiffusionResult) {
     btn.className = `tok-chip${pinnedTokenIdx === idx ? " active" : ""}`;
     btn.textContent = tok;
     btn.addEventListener("mouseenter", () => {
-      if (pinnedTokenIdx === null && lastResult) {
-        const st = lastResult.stepHistory[selectedStepIdx] ?? lastResult.stepHistory[lastResult.stepHistory.length - 1]!;
+      if (pinnedTokenIdx === null) {
+        const st = getSelectedStep();
+        if (!st) return;
         renderAttentionHeatmap($<HTMLCanvasElement>("heatmap-canvas"), $<HTMLCanvasElement>("attn-canvas"), st.crossAttnMap16, idx);
         $("hud-overlay").textContent = `ATTN OVERLAY: "${tok}"`;
         $("attn-tok-label").textContent = `ATTN: "${tok}"`;
       }
     });
     btn.addEventListener("mouseleave", () => {
-      if (pinnedTokenIdx === null && lastResult) {
-        const st = lastResult.stepHistory[selectedStepIdx] ?? lastResult.stepHistory[lastResult.stepHistory.length - 1]!;
+      if (pinnedTokenIdx === null) {
+        const st = getSelectedStep();
+        if (!st) return;
         renderAttentionHeatmap($<HTMLCanvasElement>("heatmap-canvas"), $<HTMLCanvasElement>("attn-canvas"), st.crossAttnMap16, null);
         $("hud-overlay").textContent = "OVERLAY: NONE (CLICK TOKEN)";
       }
     });
     btn.addEventListener("click", () => {
       pinnedTokenIdx = pinnedTokenIdx === idx ? null : idx;
-      if (lastResult) {
-        const st = lastResult.stepHistory[selectedStepIdx] ?? lastResult.stepHistory[lastResult.stepHistory.length - 1]!;
+      const st = getSelectedStep();
+      if (st) {
         renderAttentionHeatmap($<HTMLCanvasElement>("heatmap-canvas"), $<HTMLCanvasElement>("attn-canvas"), st.crossAttnMap16, pinnedTokenIdx);
         $("hud-overlay").textContent = pinnedTokenIdx !== null ? `PINNED ATTN: "${tok}"` : "OVERLAY: NONE (CLICK TOKEN)";
         $("attn-tok-label").textContent = pinnedTokenIdx !== null ? `ATTN: "${tok}"` : "CROSS-ATTN MAP";
-        renderTokensAndFilmstrip(lastResult);
+        updateActiveHighlights();
       }
     });
     chipsEl.appendChild(btn);
@@ -327,7 +340,7 @@ function renderTokensAndFilmstrip(res: DiffusionResult) {
       stopTrajectoryAnim();
       selectedStepIdx = idx;
       inspectStep(st);
-      renderTokensAndFilmstrip(res);
+      updateActiveHighlights();
     });
     stripEl.appendChild(card);
   });
@@ -363,23 +376,32 @@ function updateTelemetry(res: DiffusionResult) {
 
 async function runGeneration(promptOverride?: string, isLiveTyping = false) {
   if (!engine) return;
+  if (debounceTimer !== null) {
+    window.clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
   const prompt = (promptOverride ?? $<HTMLInputElement>("prompt-input").value).trim();
   if (!prompt) return;
 
   if (isGenerating) {
-    pendingLivePrompt = prompt;
+    // Preserve explicit non-live actions (4/6/8 steps, Full VAE, Presets, Seed) over debounced typing!
+    if (!pendingRequest || !isLiveTyping || pendingRequest.isLiveTyping) {
+      pendingRequest = { prompt, isLiveTyping };
+    }
     return;
   }
   isGenerating = true;
   stopTrajectoryAnim();
   $<HTMLButtonElement>("btn-gen").disabled = true;
+  $<HTMLButtonElement>("btn-play-traj").disabled = true;
 
   try {
     const steps = isLiveTyping ? 1 : Number($<HTMLSelectElement>("steps-select").value);
     const decoder = isLiveTyping
       ? "taesd"
       : ($<HTMLSelectElement>("decoder-select").value as "taesd" | "vae");
-    const seed = Number($<HTMLInputElement>("seed-input").value) || 42;
+    const parsedSeed = Number($<HTMLInputElement>("seed-input").value);
+    const seed = Number.isFinite(parsedSeed) ? parsedSeed : 42;
 
     const res = await engine.generate(prompt, {
       steps,
@@ -387,7 +409,6 @@ async function runGeneration(promptOverride?: string, isLiveTyping = false) {
       decoder,
       profileGpu: !isLiveTyping,
       onStep: (st) => {
-        selectedStepIdx = st.stepIndex;
         inspectStep(st);
       },
     });
@@ -405,10 +426,11 @@ async function runGeneration(promptOverride?: string, isLiveTyping = false) {
   } finally {
     isGenerating = false;
     $<HTMLButtonElement>("btn-gen").disabled = false;
-    if (pendingLivePrompt !== null) {
-      const next = pendingLivePrompt;
-      pendingLivePrompt = null;
-      void runGeneration(next, true);
+    $<HTMLButtonElement>("btn-play-traj").disabled = !lastResult || lastResult.stepHistory.length <= 1;
+    if (pendingRequest !== null) {
+      const next = pendingRequest;
+      pendingRequest = null;
+      void runGeneration(next.prompt, next.isLiveTyping);
     }
   }
 }
@@ -499,11 +521,11 @@ $("decoder-select").addEventListener("change", () => void runGeneration(undefine
 
 $("btn-clear-hm").addEventListener("click", () => {
   pinnedTokenIdx = null;
-  if (lastResult) {
-    const st = lastResult.stepHistory[selectedStepIdx] ?? lastResult.stepHistory[lastResult.stepHistory.length - 1]!;
+  const st = getSelectedStep();
+  if (st) {
     renderAttentionHeatmap($<HTMLCanvasElement>("heatmap-canvas"), $<HTMLCanvasElement>("attn-canvas"), st.crossAttnMap16, null);
     $("hud-overlay").textContent = "OVERLAY: NONE (CLICK TOKEN)";
-    renderTokensAndFilmstrip(lastResult);
+    updateActiveHighlights();
   }
 });
 
@@ -535,8 +557,9 @@ $("ttab-zt").addEventListener("click", () => {
   trajMode = "zt";
   $("ttab-zt").classList.add("active");
   $("ttab-x0").classList.remove("active");
-  if (lastResult) {
-    inspectStep(lastResult.stepHistory[selectedStepIdx]!);
+  const st = getSelectedStep();
+  if (lastResult && st) {
+    inspectStep(st);
     renderTokensAndFilmstrip(lastResult);
   }
 });
@@ -545,8 +568,9 @@ $("ttab-x0").addEventListener("click", () => {
   trajMode = "x0";
   $("ttab-x0").classList.add("active");
   $("ttab-zt").classList.remove("active");
-  if (lastResult) {
-    inspectStep(lastResult.stepHistory[selectedStepIdx]!);
+  const st = getSelectedStep();
+  if (lastResult && st) {
+    inspectStep(st);
     renderTokensAndFilmstrip(lastResult);
   }
 });

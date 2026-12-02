@@ -662,6 +662,22 @@ export function compileKernelToWGSL(
   }
 
   // Subcase 2A-Vec4: Direct contiguous last-axis vec4<f32> reduction (e.g. sum(axis=-1) [1024, 1024])
+  // Verify post-reduce epilogue does not also reference in_0 (which is bound as vec4<f32> here).
+  const postReadsInput = (() => {
+    const seen = new Set<number>();
+    let reads = false;
+    const walkPost = (u: UOp) => {
+      if (reads || seen.has(u.id) || u.id === redNode.id) return;
+      seen.add(u.id);
+      if (inputIds.has(u.id)) {
+        reads = true;
+        return;
+      }
+      for (const s of u.src) walkPost(s);
+    };
+    walkPost(plan.root);
+    return reads;
+  })();
   const isDirectLastAxisVec4 =
     redAxes.length === 1 &&
     redAxes[0] === lastAxis &&
@@ -669,7 +685,8 @@ export function compileKernelToWGSL(
     redN % 4 === 0 &&
     outN <= 4096 &&
     plan.inputs.length === 1 &&
-    inputIds.has(redInput.id);
+    inputIds.has(redInput.id) &&
+    !postReadsInput;
   if (isDirectLastAxisVec4) {
     const redN4 = redN / 4;
     const WG = redN4 >= 256 ? 256 : redN4 >= 128 ? 128 : redN4 >= 64 ? 64 : 32;

@@ -4,9 +4,8 @@
  * Streams official FP16 safetensors directly to WebGPU (`f16x2` packed in `u32`, ~2.45 GiB VRAM total),
  * runs 1-to-4-step photorealistic 512×512 generation in NHWC layout with zero intermediate transposes,
  * and exposes live diffusion internals:
- *   - Step-by-step denoising trajectory (`z_t`, predicted noise `eps_t`, live TAESD preview)
- *   - Live per-token Cross-Attention spatial heatmaps (`[77, 16, 16]` from UNet `up_blocks.1`)
- *   - Live UNet feature pyramid energy maps (`64×64 → 32×32 → 16×16 → 8×8 → 32×32 → 64×64`)
+ *   - Step-by-step denoising trajectory (`z_T -> z_t -> z_0`, predicted noise `eps_t`, live TAESD preview)
+ *   - Live 20-head averaged per-token Cross-Attention spatial heatmaps (`[77, 16, 16]` from UNet `up_blocks.1`)
  *   - Compiled `KernelIR` + WGSL + hardware WebGPU `timestamp-query` stage telemetry
  */
 import type { CompiledKernelIR, KPassName } from "../ir/kernelIr.js";
@@ -269,7 +268,7 @@ export class DiffusionEngine {
   private lastTokenized: ClipTokenized | null = null;
   private readonly textCondBuf: ManagedBuffer; // [77, 1024] f32
   private readonly tokenIdsBuf: ManagedBuffer; // [77] u32
-  private readonly crossAttnMap16Buf: ManagedBuffer; // [77, 256] f32
+  private readonly crossAttnMap16Buf: ManagedBuffer; // [20, 77, 256] f32 (all 20 heads, race-free!)
 
   private constructor(init: {
     ctx: RuntimeContext;
@@ -338,15 +337,11 @@ export class DiffusionEngine {
     };
     this.textCondBuf = allocPersist(77 * 1024 * 4);
     this.tokenIdsBuf = allocPersist(77 * 4);
-    this.crossAttnMap16Buf = allocPersist(77 * 256 * 4);
+    this.crossAttnMap16Buf = allocPersist(20 * 77 * 256 * 4);
   }
 
   get vramBytes(): number {
     return this._vramBytes;
-  }
-
-  get hasFullVae(): boolean {
-    return this.vaeDecoder !== null;
   }
 
   static async load(
@@ -643,7 +638,7 @@ export class DiffusionEngine {
     return Array.from(this.inspectorEntries.values());
   }
 
-  // Helper to emit a dispatch and track temporary buffers for automatic release after runBatch()
+  // Helper to emit a Linear dispatch
   private pushLinear(
     dispatches: DispatchSpec[],
     out: ManagedBuffer,
@@ -690,9 +685,13 @@ export class DiffusionEngine {
       );
       return;
     }
+    if (conv.kH !== 3) {
+      throw new Error(`[DiffusionEngine] Unsupported conv kernel size kH=${conv.kH} with stride=${stride}`);
+    }
     const hOut = stride === 1 ? H : Math.floor((H + 1) / 2);
     const wOut = stride === 1 ? W : Math.floor((W + 1) / 2);
-    const wg = grid2D(hOut * wOut, conv.cOut, 64, 128);
+    const bn = conv.cOut <= 64 ? 64 : 128;
+    const wg = grid2D(hOut * wOut, conv.cOut, 64, bn);
     const hasB = conv.b !== null;
     const hasSkip = skipBuf !== null;
     const ir = this.getIR(
@@ -752,9 +751,7 @@ export class DiffusionEngine {
     stage: DiffusionKernelEntry["stage"],
   ) {
     const count = total % 4 === 0 ? total / 4 : total;
-    const totalWg = Math.ceil(count / 256);
-    const wg: [number, number, number] =
-      totalWg <= 32768 ? [totalWg, 1, 1] : [32768, Math.ceil(totalWg / 32768), 1];
+    const wg = grid1DWrap(count);
     const ir = this.getIR(`add_${total}`, `${stage}_add`, stage, wg, () => compileAddIR(total));
     dispatches.push({ key: ir.wgsl, wgsl: ir.wgsl, buffers: [out, a, b], workgroups: wg, label: `${stage}_add` });
   }
@@ -770,7 +767,6 @@ export class DiffusionEngine {
       return { tokenized: this.lastTokenized, ms: 0, gpuMs: 0 };
     }
 
-    this.ctx.bufferPool.upload(this.tokenIdsBuf, tokenized.ids);
     const temps: ManagedBuffer[] = [];
     const tmp = (floats: number): ManagedBuffer => {
       const b = this.ctx.bufferPool.acquire(floats * 4);
@@ -778,55 +774,56 @@ export class DiffusionEngine {
       return b;
     };
 
-    const M = 77;
-    const D = 1024;
-    const xBuf = tmp(M * D);
-    const lnBuf = tmp(M * D);
-    const qBuf = tmp(M * D);
-    const kBuf = tmp(M * D);
-    const vBuf = tmp(M * D);
-    const attnBuf = tmp(M * D);
-    const mlpBuf = tmp(M * 4096);
-
-    const dispatches: DispatchSpec[] = [];
-    const embWg = grid1D(M * D);
-    const embIr = this.getIR("clip_emb", "clip_embed", "clip", embWg, () => compileClipEmbedIR(M, D));
-    dispatches.push({
-      key: embIr.wgsl,
-      wgsl: embIr.wgsl,
-      buffers: [xBuf, this.tokenIdsBuf, this.clipTokEmb, this.clipPosEmb],
-      workgroups: embWg,
-      label: "clip_emb",
-    });
-
-    const sg = this.ctx.hasSubgroups;
-    const attnWg: [number, number, number] = sg ? [Math.ceil(M / 4), 16, 1] : [Math.ceil(M / 64), 16, 1];
-    const attnIr = this.getIR(`clip_attn_${sg}`, "clip_causal_attn", "clip", attnWg, () =>
-      compileMultiHeadAttnIR(M, M, 16, 64, true, false, sg),
-    );
-
-    for (let i = 0; i < this.clipLayers.length; i++) {
-      const L = this.clipLayers[i]!;
-      this.pushLayerNorm(dispatches, lnBuf, xBuf, L.ln1, M, D, "clip");
-      this.pushLinear(dispatches, qBuf, lnBuf, L.q, M, "clip", "none");
-      this.pushLinear(dispatches, kBuf, lnBuf, L.k, M, "clip", "none");
-      this.pushLinear(dispatches, vBuf, lnBuf, L.v, M, "clip", "none");
-      dispatches.push({
-        key: attnIr.wgsl,
-        wgsl: attnIr.wgsl,
-        buffers: [attnBuf, qBuf, kBuf, vBuf],
-        workgroups: attnWg,
-        label: `clip_l${i}_attn`,
-      });
-      this.pushLinear(dispatches, xBuf, attnBuf, L.out, M, "clip", "add_residual");
-      this.pushLayerNorm(dispatches, lnBuf, xBuf, L.ln2, M, D, "clip");
-      this.pushLinear(dispatches, mlpBuf, lnBuf, L.fc1, M, "clip", "gelu");
-      this.pushLinear(dispatches, xBuf, mlpBuf, L.fc2, M, "clip", "add_residual");
-    }
-
-    this.pushLayerNorm(dispatches, this.textCondBuf, xBuf, this.clipFinalLn, M, D, "clip");
-
     try {
+      this.ctx.bufferPool.upload(this.tokenIdsBuf, tokenized.ids);
+      const M = 77;
+      const D = 1024;
+      const xBuf = tmp(M * D);
+      const lnBuf = tmp(M * D);
+      const qBuf = tmp(M * D);
+      const kBuf = tmp(M * D);
+      const vBuf = tmp(M * D);
+      const attnBuf = tmp(M * D);
+      const mlpBuf = tmp(M * 4096);
+
+      const dispatches: DispatchSpec[] = [];
+      const embWg = grid1D(M * D);
+      const embIr = this.getIR("clip_emb", "clip_embed", "clip", embWg, () => compileClipEmbedIR(M, D));
+      dispatches.push({
+        key: embIr.wgsl,
+        wgsl: embIr.wgsl,
+        buffers: [xBuf, this.tokenIdsBuf, this.clipTokEmb, this.clipPosEmb],
+        workgroups: embWg,
+        label: "clip_emb",
+      });
+
+      const sg = this.ctx.hasSubgroups;
+      const attnWg: [number, number, number] = sg ? [Math.ceil(M / 4), 16, 1] : [Math.ceil(M / 64), 16, 1];
+      const attnIr = this.getIR(`clip_attn_${sg}`, "clip_causal_attn", "clip", attnWg, () =>
+        compileMultiHeadAttnIR(M, M, 16, 64, true, false, sg),
+      );
+
+      for (let i = 0; i < this.clipLayers.length; i++) {
+        const L = this.clipLayers[i]!;
+        this.pushLayerNorm(dispatches, lnBuf, xBuf, L.ln1, M, D, "clip");
+        this.pushLinear(dispatches, qBuf, lnBuf, L.q, M, "clip", "none");
+        this.pushLinear(dispatches, kBuf, lnBuf, L.k, M, "clip", "none");
+        this.pushLinear(dispatches, vBuf, lnBuf, L.v, M, "clip", "none");
+        dispatches.push({
+          key: attnIr.wgsl,
+          wgsl: attnIr.wgsl,
+          buffers: [attnBuf, qBuf, kBuf, vBuf],
+          workgroups: attnWg,
+          label: `clip_l${i}_attn`,
+        });
+        this.pushLinear(dispatches, xBuf, attnBuf, L.out, M, "clip", "add_residual");
+        this.pushLayerNorm(dispatches, lnBuf, xBuf, L.ln2, M, D, "clip");
+        this.pushLinear(dispatches, mlpBuf, lnBuf, L.fc1, M, "clip", "gelu");
+        this.pushLinear(dispatches, xBuf, mlpBuf, L.fc2, M, "clip", "add_residual");
+      }
+
+      this.pushLayerNorm(dispatches, this.textCondBuf, xBuf, this.clipFinalLn, M, D, "clip");
+
       const res = await this.ctx.executor.runBatch(dispatches, profileGpu);
       this.lastPrompt = prompt;
       this.lastTokenized = tokenized;
@@ -850,20 +847,17 @@ export class DiffusionEngine {
       return b;
     };
 
-    const dispatches: DispatchSpec[] = [];
+    try {
+      const dispatches: DispatchSpec[] = [];
 
-    // 1. Timestep embedding: sinusoidal[320] -> linear1(1280) + SiLU -> linear2(1280)
-    const sinBuf = tmp(320);
-    this.ctx.bufferPool.upload(sinBuf, sinusoidalTimestepEmbedding(timestep, 320));
-    const tHid = tmp(1280);
-    const tEmb = tmp(1280);
-    const tEmbSilu = tmp(1280);
-    this.pushLinear(dispatches, tHid, sinBuf, this.unetTimeL1, 1, "unet", "silu");
-    this.pushLinear(dispatches, tEmb, tHid, this.unetTimeL2, 1, "unet", "silu");
-    // Wait: diffusers applies SiLU INSIDE ResnetBlock before time_emb_proj (not after linear_2)!
-    // So linear_2 has act="none", and we compute silu(tEmb) once by passing linear_2 with act="silu"!
-    // Since EVERY resnet does `time_emb_proj(silu(tEmb))`, applying SiLU right at linear_2 is 100% mathematically identical!
-    void tEmbSilu;
+      // 1. Timestep embedding: sinusoidal[320] -> linear1(1280)+SiLU -> linear2(1280)+SiLU
+      // (Every ResNet applies silu(tEmb) before time_emb_proj, so fusing SiLU into linear_2 is exact!)
+      const sinBuf = tmp(320);
+      this.ctx.bufferPool.upload(sinBuf, sinusoidalTimestepEmbedding(timestep, 320));
+      const tHid = tmp(1280);
+      const tEmb = tmp(1280);
+      this.pushLinear(dispatches, tHid, sinBuf, this.unetTimeL1, 1, "unet", "silu");
+      this.pushLinear(dispatches, tEmb, tHid, this.unetTimeL2, 1, "unet", "silu");
 
     // 2. Input latent -> conv_in -> [64, 64, 320]
     const zInBuf = tmp(64 * 64 * 4);
@@ -1056,7 +1050,6 @@ export class DiffusionEngine {
     const epsBuf = tmp(64 * 64 * 4);
     this.pushConv(dispatches, epsBuf, outNorm, this.unetConvOut, 64, 64, "unet", 1);
 
-    try {
       const res = await this.ctx.executor.runBatch(dispatches, profileGpu);
       const breakdown: Record<string, number> = {};
       if (profileGpu && res.perKernelGpuMs) {
@@ -1065,8 +1058,20 @@ export class DiffusionEngine {
           breakdown[lbl] = (breakdown[lbl] ?? 0) + (res.perKernelGpuMs[i] ?? 0);
         }
       }
-      const eps = await this.ctx.bufferPool.readFloat32(epsBuf, 64 * 64 * 4);
-      const crossAttnMap16 = await this.ctx.bufferPool.readFloat32(this.crossAttnMap16Buf, 77 * 256);
+      const [eps, rawHeads] = await Promise.all([
+        this.ctx.bufferPool.readFloat32(epsBuf, 64 * 64 * 4),
+        this.ctx.bufferPool.readFloat32(this.crossAttnMap16Buf, 20 * 77 * 256),
+      ]);
+      // Average across all 20 heads into [77, 256] for crisp semantic token heatmaps!
+      const crossAttnMap16 = new Float32Array(77 * 256);
+      const planeSize = 77 * 256;
+      const invHeads = 1 / 20;
+      for (let hIdx = 0; hIdx < 20; hIdx++) {
+        const hOff = hIdx * planeSize;
+        for (let i = 0; i < planeSize; i++) {
+          crossAttnMap16[i]! += rawHeads[hOff + i]! * invHeads;
+        }
+      }
       return { eps, crossAttnMap16, ms: performance.now() - t0, gpuMs: res.gpuTimeMs ?? null, breakdown };
     } finally {
       for (const b of temps) this.ctx.bufferPool.release(b);
@@ -1085,50 +1090,50 @@ export class DiffusionEngine {
       temps.push(b);
       return b;
     };
-    const dispatches: DispatchSpec[] = [];
-
-    const zIn = tmp(64 * 64 * 4);
-    this.ctx.bufferPool.upload(zIn, latent);
-    const zClamp = tmp(64 * 64 * 4);
-    const clWg = grid1D(64 * 64 * 4);
-    const clIr = this.getIR("taesd_clamp", "taesd_clamp", "vae", clWg, () => compileTaesdClampIR(64 * 64 * 4));
-    dispatches.push({ key: clIr.wgsl, wgsl: clIr.wgsl, buffers: [zClamp, zIn], workgroups: clWg, label: "taesd_clamp" });
-
-    let h = tmp(64 * 64 * 64);
-    this.pushConv(dispatches, h, zClamp, this.taesdConvIn, 64, 64, "vae", 1, true);
-
-    const runTaesdBlock = (x: ManagedBuffer, blk: TaesdBlockW, H: number, W: number): ManagedBuffer => {
-      const t1 = tmp(H * W * 64);
-      this.pushConv(dispatches, t1, x, blk.c0, H, W, "vae", 1, true);
-      const t2 = tmp(H * W * 64);
-      this.pushConv(dispatches, t2, t1, blk.c2, H, W, "vae", 1, true);
-      const out = tmp(H * W * 64);
-      this.pushConv(dispatches, out, t2, blk.c4, H, W, "vae", 1, true, x); // fused +skip + ReLU!
-      return out;
-    };
-
-    const runUpsample = (x: ManagedBuffer, conv: GpuConv, H: number, W: number): ManagedBuffer => {
-      const up = tmp(H * 2 * W * 2 * 64);
-      const upWg = grid1D((H * 2 * W * 2 * 64) / 4);
-      const upIr = this.getIR(`up2x_${H}_${W}_64`, "vae_upsample2x", "vae", upWg, () => compileUpsample2xIR(H, W, 64));
-      dispatches.push({ key: upIr.wgsl, wgsl: upIr.wgsl, buffers: [up, x], workgroups: upWg, label: "taesd_up" });
-      const out = tmp(H * 2 * W * 2 * 64);
-      this.pushConv(dispatches, out, up, conv, H * 2, W * 2, "vae", 1, false);
-      return out;
-    };
-
-    for (const blk of this.taesdStage0) h = runTaesdBlock(h, blk, 64, 64);
-    h = runUpsample(h, this.taesdUp0, 64, 64);
-    for (const blk of this.taesdStage1) h = runTaesdBlock(h, blk, 128, 128);
-    h = runUpsample(h, this.taesdUp1, 128, 128);
-    for (const blk of this.taesdStage2) h = runTaesdBlock(h, blk, 256, 256);
-    h = runUpsample(h, this.taesdUp2, 256, 256);
-    for (const blk of this.taesdStage3) h = runTaesdBlock(h, blk, 512, 512);
-
-    const rgbBuf = tmp(512 * 512 * 3);
-    this.pushConv(dispatches, rgbBuf, h, this.taesdConvOut, 512, 512, "vae", 1, false);
-
     try {
+      const dispatches: DispatchSpec[] = [];
+
+      const zIn = tmp(64 * 64 * 4);
+      this.ctx.bufferPool.upload(zIn, latent);
+      const zClamp = tmp(64 * 64 * 4);
+      const clWg = grid1D(64 * 64 * 4);
+      const clIr = this.getIR("taesd_clamp", "taesd_clamp", "vae", clWg, () => compileTaesdClampIR(64 * 64 * 4));
+      dispatches.push({ key: clIr.wgsl, wgsl: clIr.wgsl, buffers: [zClamp, zIn], workgroups: clWg, label: "taesd_clamp" });
+
+      let h = tmp(64 * 64 * 64);
+      this.pushConv(dispatches, h, zClamp, this.taesdConvIn, 64, 64, "vae", 1, true);
+
+      const runTaesdBlock = (x: ManagedBuffer, blk: TaesdBlockW, H: number, W: number): ManagedBuffer => {
+        const t1 = tmp(H * W * 64);
+        this.pushConv(dispatches, t1, x, blk.c0, H, W, "vae", 1, true);
+        const t2 = tmp(H * W * 64);
+        this.pushConv(dispatches, t2, t1, blk.c2, H, W, "vae", 1, true);
+        const out = tmp(H * W * 64);
+        this.pushConv(dispatches, out, t2, blk.c4, H, W, "vae", 1, true, x); // fused +skip + ReLU!
+        return out;
+      };
+
+      const runUpsample = (x: ManagedBuffer, conv: GpuConv, H: number, W: number): ManagedBuffer => {
+        const up = tmp(H * 2 * W * 2 * 64);
+        const upWg = grid1DWrap((H * 2 * W * 2 * 64) / 4);
+        const upIr = this.getIR(`up2x_${H}_${W}_64`, "vae_upsample2x", "vae", upWg, () => compileUpsample2xIR(H, W, 64));
+        dispatches.push({ key: upIr.wgsl, wgsl: upIr.wgsl, buffers: [up, x], workgroups: upWg, label: "taesd_up" });
+        const out = tmp(H * 2 * W * 2 * 64);
+        this.pushConv(dispatches, out, up, conv, H * 2, W * 2, "vae", 1, false);
+        return out;
+      };
+
+      for (const blk of this.taesdStage0) h = runTaesdBlock(h, blk, 64, 64);
+      h = runUpsample(h, this.taesdUp0, 64, 64);
+      for (const blk of this.taesdStage1) h = runTaesdBlock(h, blk, 128, 128);
+      h = runUpsample(h, this.taesdUp1, 128, 128);
+      for (const blk of this.taesdStage2) h = runTaesdBlock(h, blk, 256, 256);
+      h = runUpsample(h, this.taesdUp2, 256, 256);
+      for (const blk of this.taesdStage3) h = runTaesdBlock(h, blk, 512, 512);
+
+      const rgbBuf = tmp(512 * 512 * 3);
+      this.pushConv(dispatches, rgbBuf, h, this.taesdConvOut, 512, 512, "vae", 1, false);
+
       const res = await this.ctx.executor.runBatch(dispatches, profileGpu);
       const rgb = await this.ctx.bufferPool.readFloat32(rgbBuf, 512 * 512 * 3);
       const rgba = new Uint8ClampedArray(512 * 512 * 4);
@@ -1158,92 +1163,92 @@ export class DiffusionEngine {
       temps.push(b);
       return b;
     };
-    const dispatches: DispatchSpec[] = [];
-
-    const zIn = tmp(64 * 64 * 4);
-    this.ctx.bufferPool.upload(zIn, latent);
-    const zScaled = tmp(64 * 64 * 4);
-    const scWg = grid1D(64 * 64 * 4);
-    const scIr = this.getIR("vae_scale", "vae_scale", "vae", scWg, () =>
-      compileScaleIR(64 * 64 * 4, 1.0 / 0.18215),
-    );
-    dispatches.push({ key: scIr.wgsl, wgsl: scIr.wgsl, buffers: [zScaled, zIn], workgroups: scWg, label: "vae_scale" });
-
-    const pq = tmp(64 * 64 * 4);
-    this.pushConv(dispatches, pq, zScaled, vae.postQuant, 64, 64, "vae", 1);
-    let h = tmp(64 * 64 * 512);
-    this.pushConv(dispatches, h, pq, vae.convIn, 64, 64, "vae", 1);
-
-    const runVaeResnet = (x: ManagedBuffer, r: VaeResnetW, H: number, W: number): ManagedBuffer => {
-      const HW = H * W;
-      const n1 = tmp(HW * r.conv1.cIn);
-      this.pushGroupNorm(dispatches, n1, x, r.norm1, HW, r.conv1.cIn, "vae", true);
-      const c1 = tmp(HW * r.conv1.cOut);
-      this.pushConv(dispatches, c1, n1, r.conv1, H, W, "vae", 1);
-      const n2 = tmp(HW * r.conv1.cOut);
-      this.pushGroupNorm(dispatches, n2, c1, r.norm2, HW, r.conv1.cOut, "vae", true);
-      const c2 = tmp(HW * r.conv2.cOut);
-      this.pushConv(dispatches, c2, n2, r.conv2, H, W, "vae", 1);
-      let skip = x;
-      if (r.shortcut) {
-        skip = tmp(HW * r.conv2.cOut);
-        this.pushConv(dispatches, skip, x, r.shortcut, H, W, "vae", 1);
-      }
-      const out = tmp(HW * r.conv2.cOut);
-      this.pushAdd(dispatches, out, c2, skip, HW * r.conv2.cOut, "vae");
-      return out;
-    };
-
-    // Mid block
-    h = runVaeResnet(h, vae.midRes0, 64, 64);
-    const mn = tmp(64 * 64 * 512);
-    this.pushGroupNorm(dispatches, mn, h, vae.midAttnNorm, 64 * 64, 512, "vae", false);
-    const mq = tmp(64 * 64 * 512);
-    const mk = tmp(64 * 64 * 512);
-    const mv = tmp(64 * 64 * 512);
-    this.pushLinear(dispatches, mq, mn, vae.midAttnQ, 64 * 64, "vae", "none");
-    this.pushLinear(dispatches, mk, mn, vae.midAttnK, 64 * 64, "vae", "none");
-    this.pushLinear(dispatches, mv, mn, vae.midAttnV, 64 * 64, "vae", "none");
-    const ma = tmp(64 * 64 * 512);
-    const maWg: [number, number, number] = [4096, 1, 1];
-    const maIr = this.getIR("vae_mid_attn", "vae_mid_attn", "vae", maWg, () => compileVaeMidAttnIR(4096, 512));
-    dispatches.push({ key: maIr.wgsl, wgsl: maIr.wgsl, buffers: [ma, mq, mk, mv], workgroups: maWg, label: "vae_mid_attn" });
-    const maOut = tmp(64 * 64 * 512);
-    this.pushLinear(dispatches, maOut, ma, vae.midAttnOut, 64 * 64, "vae", "none");
-    const hMid = tmp(64 * 64 * 512);
-    this.pushAdd(dispatches, hMid, maOut, h, 64 * 64 * 512, "vae");
-    h = runVaeResnet(hMid, vae.midRes1, 64, 64);
-
-    // Up blocks (64 -> 128 -> 256 -> 512)
-    let curH = 64;
-    let curW = 64;
-    for (let b = 0; b < 4; b++) {
-      const blk = vae.upBlocks[b]!;
-      for (const r of blk.resnets) {
-        h = runVaeResnet(h, r, curH, curW);
-      }
-      if (blk.upsample) {
-        const c = blk.upsample.cIn;
-        const up = tmp(curH * 2 * curW * 2 * c);
-        const upWg = grid1DWrap((curH * 2 * curW * 2 * c) / 4);
-        const upIr = this.getIR(`up2x_${curH}_${curW}_${c}`, "vae_upsample2x", "vae", upWg, () =>
-          compileUpsample2xIR(curH, curW, c),
-        );
-        dispatches.push({ key: upIr.wgsl, wgsl: upIr.wgsl, buffers: [up, h], workgroups: upWg, label: "vae_up2x" });
-        curH *= 2;
-        curW *= 2;
-        const uc = tmp(curH * curW * blk.upsample.cOut);
-        this.pushConv(dispatches, uc, up, blk.upsample, curH, curW, "vae", 1);
-        h = uc;
-      }
-    }
-
-    const nOut = tmp(512 * 512 * 128);
-    this.pushGroupNorm(dispatches, nOut, h, vae.normOut, 512 * 512, 128, "vae", true);
-    const rgbBuf = tmp(512 * 512 * 3);
-    this.pushConv(dispatches, rgbBuf, nOut, vae.convOut, 512, 512, "vae", 1);
-
     try {
+      const dispatches: DispatchSpec[] = [];
+
+      const zIn = tmp(64 * 64 * 4);
+      this.ctx.bufferPool.upload(zIn, latent);
+      const zScaled = tmp(64 * 64 * 4);
+      const scWg = grid1D(64 * 64 * 4);
+      const scIr = this.getIR("vae_scale", "vae_scale", "vae", scWg, () =>
+        compileScaleIR(64 * 64 * 4, 1.0 / 0.18215),
+      );
+      dispatches.push({ key: scIr.wgsl, wgsl: scIr.wgsl, buffers: [zScaled, zIn], workgroups: scWg, label: "vae_scale" });
+
+      const pq = tmp(64 * 64 * 4);
+      this.pushConv(dispatches, pq, zScaled, vae.postQuant, 64, 64, "vae", 1);
+      let h = tmp(64 * 64 * 512);
+      this.pushConv(dispatches, h, pq, vae.convIn, 64, 64, "vae", 1);
+
+      const runVaeResnet = (x: ManagedBuffer, r: VaeResnetW, H: number, W: number): ManagedBuffer => {
+        const HW = H * W;
+        const n1 = tmp(HW * r.conv1.cIn);
+        this.pushGroupNorm(dispatches, n1, x, r.norm1, HW, r.conv1.cIn, "vae", true);
+        const c1 = tmp(HW * r.conv1.cOut);
+        this.pushConv(dispatches, c1, n1, r.conv1, H, W, "vae", 1);
+        const n2 = tmp(HW * r.conv1.cOut);
+        this.pushGroupNorm(dispatches, n2, c1, r.norm2, HW, r.conv1.cOut, "vae", true);
+        const c2 = tmp(HW * r.conv2.cOut);
+        this.pushConv(dispatches, c2, n2, r.conv2, H, W, "vae", 1);
+        let skip = x;
+        if (r.shortcut) {
+          skip = tmp(HW * r.conv2.cOut);
+          this.pushConv(dispatches, skip, x, r.shortcut, H, W, "vae", 1);
+        }
+        const out = tmp(HW * r.conv2.cOut);
+        this.pushAdd(dispatches, out, c2, skip, HW * r.conv2.cOut, "vae");
+        return out;
+      };
+
+      // Mid block
+      h = runVaeResnet(h, vae.midRes0, 64, 64);
+      const mn = tmp(64 * 64 * 512);
+      this.pushGroupNorm(dispatches, mn, h, vae.midAttnNorm, 64 * 64, 512, "vae", false);
+      const mq = tmp(64 * 64 * 512);
+      const mk = tmp(64 * 64 * 512);
+      const mv = tmp(64 * 64 * 512);
+      this.pushLinear(dispatches, mq, mn, vae.midAttnQ, 64 * 64, "vae", "none");
+      this.pushLinear(dispatches, mk, mn, vae.midAttnK, 64 * 64, "vae", "none");
+      this.pushLinear(dispatches, mv, mn, vae.midAttnV, 64 * 64, "vae", "none");
+      const ma = tmp(64 * 64 * 512);
+      const maWg: [number, number, number] = [4096, 1, 1];
+      const sg = this.ctx.hasSubgroups;
+      const maIr = this.getIR(`vae_mid_attn_${sg}`, "vae_mid_attn", "vae", maWg, () =>
+        compileVaeMidAttnIR(4096, 512, sg),
+      );
+      dispatches.push({ key: maIr.wgsl, wgsl: maIr.wgsl, buffers: [ma, mq, mk, mv], workgroups: maWg, label: "vae_mid_attn" });
+      this.pushLinear(dispatches, h, ma, vae.midAttnOut, 64 * 64, "vae", "add_residual");
+      h = runVaeResnet(h, vae.midRes1, 64, 64);
+
+      // Up blocks (64 -> 128 -> 256 -> 512)
+      let curH = 64;
+      let curW = 64;
+      for (let b = 0; b < 4; b++) {
+        const blk = vae.upBlocks[b]!;
+        for (const r of blk.resnets) {
+          h = runVaeResnet(h, r, curH, curW);
+        }
+        if (blk.upsample) {
+          const c = blk.upsample.cIn;
+          const up = tmp(curH * 2 * curW * 2 * c);
+          const upWg = grid1DWrap((curH * 2 * curW * 2 * c) / 4);
+          const upIr = this.getIR(`up2x_${curH}_${curW}_${c}`, "vae_upsample2x", "vae", upWg, () =>
+            compileUpsample2xIR(curH, curW, c),
+          );
+          dispatches.push({ key: upIr.wgsl, wgsl: upIr.wgsl, buffers: [up, h], workgroups: upWg, label: "vae_up2x" });
+          curH *= 2;
+          curW *= 2;
+          const uc = tmp(curH * curW * blk.upsample.cOut);
+          this.pushConv(dispatches, uc, up, blk.upsample, curH, curW, "vae", 1);
+          h = uc;
+        }
+      }
+
+      const nOut = tmp(512 * 512 * 128);
+      this.pushGroupNorm(dispatches, nOut, h, vae.normOut, 512 * 512, 128, "vae", true);
+      const rgbBuf = tmp(512 * 512 * 3);
+      this.pushConv(dispatches, rgbBuf, nOut, vae.convOut, 512, 512, "vae", 1);
+
       const res = await this.ctx.executor.runBatch(dispatches, profileGpu);
       const rgb = await this.ctx.bufferPool.readFloat32(rgbBuf, 512 * 512 * 3);
       const rgba = new Uint8ClampedArray(512 * 512 * 4);
@@ -1289,9 +1294,9 @@ export class DiffusionEngine {
     let hasGpuTs = false;
     let lastDecodeMs = 0;
     let lastDecodeGpuMs: number | null = null;
-    let lastRgba: Uint8ClampedArray = new Uint8ClampedArray(512 * 512 * 4);
-    let lastMap: Float32Array = new Float32Array(77 * 256);
-    let lastNoise: Float32Array = new Float32Array(64 * 64 * 4);
+    let lastRgba!: Uint8ClampedArray;
+    let lastMap!: Float32Array;
+    let lastNoise!: Float32Array;
     const unetBreakdownMs: Record<string, number> = {};
     const stepHistory: DiffusionStepInternals[] = [];
 
@@ -1301,6 +1306,7 @@ export class DiffusionEngine {
       const initInv = 1.0 / Math.sqrt(initSigma * initSigma + 1.0);
       for (let i = 0; i < latent.length; i++) scaledIn[i] = latent[i]! * initInv;
       const noiseDec = await this.decodeTaesd(scaledIn, false);
+      const initLatentCopy = scaledIn.slice();
       const initStep: DiffusionStepInternals = {
         stepIndex: 0,
         totalSteps: steps,
@@ -1310,8 +1316,8 @@ export class DiffusionEngine {
         unetMs: 0,
         unetGpuMs: 0,
         decodeMs: noiseDec.ms,
-        latentX0: scaledIn.slice(),
-        latentZt: scaledIn.slice(),
+        latentX0: initLatentCopy,
+        latentZt: initLatentCopy,
         predNoise: new Float32Array(64 * 64 * 4),
         rgba: noiseDec.rgba,
         rgbaZt: noiseDec.rgba,
@@ -1352,12 +1358,12 @@ export class DiffusionEngine {
       lastNoise = uRes.eps;
       lastMap = uRes.crossAttnMap16;
 
-      // Live decode: on final step z_next === pred_x0 (1 decode!); on intermediate steps decode z_next (trajectory) + pred_x0!
+      // Live decode: on final step z_next === pred_x0 (1 decode!); on intermediate steps decode z_next + pred_x0
       const isFinal = s === steps - 1;
       const useFull = decoder === "vae" && isFinal && this.vaeDecoder !== null;
       const decX0 = useFull
         ? await this.decodeFullVae(predX0, profileGpu)
-        : await this.decodeTaesd(predX0, profileGpu);
+        : await this.decodeTaesd(predX0, profileGpu && isFinal);
       const decZt = isFinal ? decX0 : await this.decodeTaesd(nextZtScaled, false);
 
       lastDecodeMs = decX0.ms;
@@ -1374,7 +1380,7 @@ export class DiffusionEngine {
         decodeMs: decX0.ms,
         latentX0: predX0.slice(),
         latentZt: nextZtScaled,
-        predNoise: uRes.eps.slice(),
+        predNoise: uRes.eps,
         rgba: decX0.rgba,
         rgbaZt: decZt.rgba,
         crossAttnMap16: uRes.crossAttnMap16,

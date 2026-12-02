@@ -55,7 +55,7 @@ Measured on Apple Silicon (live Chromium WebGPU, hardware `timestamp-query`):
 | **3D Gaussian Splatting** (`train`) | 32,768 splats · 32 views · 512×284 | **111.0 steps/s** | **5.3 ms / step** | ~120 MB |
 | **Granite-3.1-1B-A400M** (MoE `Q4_0`) | 24L · 32 experts Top-8 (400M active) | **318.4 tok/s** | **2.66 ms / tok** | 0.75 GiB |
 | **OLMoE-1B-7B-0125** (MoE `Q4_0`) | 16L · 64 experts Top-8 (1.3B active) | **172.6 tok/s** | **5.22 ms / tok** | 3.70 GiB |
-| **SD-Turbo Diffusion** (`512×512`) | OpenCLIP ViT-H + 865M UNet FP16 + TAESD | **642 ms / img** (1-step) | **485 ms UNet** | 2.34 GiB |
+| **SD-Turbo Diffusion** (`512×512`) | OpenCLIP ViT-H + 865M UNet FP16 + TAESD | **574 ms / img** (1-step) | **466 ms UNet** | 2.34 GiB |
 | **Tiled `vec4` Matmul** (`1024 × 1024`) | `64×128×16` · `8×8` register upcast | **2.98 TF/s** | **0.72 ms** | — |
 | **Fused Elementwise JIT** (`Q2`) | 4M elements · 4 fused ops | **320 GB/s** | — | — |
 
