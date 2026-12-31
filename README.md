@@ -5,11 +5,10 @@
 <h1 align="center">TensorScript v2</h1>
 
 <p align="center">
-  A lazy, fusing WebGPU tensor compiler, autograd engine, quantized MoE runtime, live SD-Turbo diffusion engine, and all-atom protein folding engine in pure TypeScript — zero ML framework dependencies.<br/>
+  A lazy, fusing WebGPU tensor compiler, autograd engine, quantized MoE runtime, real-time depth estimator, and all-atom protein folding engine in pure TypeScript — zero ML framework dependencies.<br/>
   <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b> ·
-  <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion (SD-Turbo)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/depth.html">Webcam Depth</a></b>
 </p>
 
@@ -32,9 +31,9 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion &amp; Internals (SD-Turbo 512×512)</a></b><br/>
-      <sub>574 ms/img (1-step) · 57 ms TAESD · live trajectory &amp; cross-attention maps</sub><br/><br/>
-      <a href="https://xnought.github.io/tensorscript2/diffusion.html"><img src="assets/diffusion-demo.gif" alt="SD-Turbo live WebGPU text-to-image diffusion with denoising trajectory and cross-attention heatmaps" width="100%" /></a>
+      <b><a href="https://xnought.github.io/tensorscript2/depth.html">Webcam Depth &amp; 3D Point Clouds (Depth Anything V2 Small)</a></b><br/>
+      <sub>DINOv2 ViT-S/14 + DPT · 448×252 · <a href="benchmarks/depth.md">30 fps in M3 Max camera replay</a></sub><br/><br/>
+      <a href="https://xnought.github.io/tensorscript2/depth.html"><img src="assets/depth-interface.gif" alt="TensorScript estimates relative depth from a train photo and rotates the resulting 3D point cloud" width="100%" /></a>
     </td>
     <td width="50%" align="center">
       <b><a href="#protein-folding-simplefold--esm2">Protein Folding &amp; Internals (SimpleFold-100M + ESM2-3B)</a></b><br/>
@@ -43,12 +42,6 @@
     </td>
   </tr>
 </table>
-
-<p align="center">
-  <b><a href="https://xnought.github.io/tensorscript2/depth.html">Live Webcam Depth &amp; 3D Point Clouds (Depth Anything V2 Small)</a></b><br/>
-  <sub>DINOv2 ViT-S/14 + DPT · 448×252 · 112,896 points · <a href="benchmarks/depth.md">30 fps on M3 Max in camera replay</a></sub><br/><br/>
-  <a href="https://xnought.github.io/tensorscript2/depth.html"><img src="assets/depth-interface.gif" alt="TensorScript estimates relative depth from a train photo and rotates the resulting 3D point cloud" width="800" /></a>
-</p>
 
 ---
 
