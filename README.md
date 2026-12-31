@@ -9,7 +9,8 @@
   <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b> ·
-  <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion (SD-Turbo)</a></b>
+  <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion (SD-Turbo)</a></b> ·
+  <b><a href="https://xnought.github.io/tensorscript2/depth.html">Webcam Depth</a></b>
 </p>
 
 ---
@@ -42,6 +43,12 @@
     </td>
   </tr>
 </table>
+
+<p align="center">
+  <b><a href="https://xnought.github.io/tensorscript2/depth.html">Live Webcam Depth &amp; 3D Point Clouds (Depth Anything V2 Small)</a></b><br/>
+  <sub>DINOv2 ViT-S/14 + DPT · 448×252 · 112,896 points · <a href="benchmarks/depth.md">30 fps on M3 Max in camera replay</a></sub><br/><br/>
+  <a href="https://xnought.github.io/tensorscript2/depth.html"><img src="assets/depth-interface.gif" alt="TensorScript estimates relative depth from a train photo and rotates the resulting 3D point cloud" width="800" /></a>
+</p>
 
 ---
 
