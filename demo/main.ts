@@ -1,3 +1,4 @@
+import { highlightWGSL } from "./wgsl.js";
 import {
   type Camera3D,
   FastSplat3DTrainer,
@@ -163,23 +164,6 @@ let cachedKernelData: KernelInspectionData | null = null;
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function highlightWGSL(code: string): string {
-  return escapeHtml(code)
-    .replace(/(\/\/[^\n]*)/g, '<span class="wg-cmt">$1</span>')
-    .replace(
-      /(@(?:compute|workgroup_size|group|binding|builtin)\b)/g,
-      '<span class="wg-attr">$1</span>',
-    )
-    .replace(
-      /\b(fn|let|var|const|if|else|for|return|break|continue|enable|workgroupBarrier|workgroupUniformLoad|select|atomicLoad|atomicStore|atomicCompareExchangeWeak|bitcast)\b/g,
-      '<span class="wg-kw">$1</span>',
-    )
-    .replace(
-      /\b(f32|f16|u32|i32|bool|vec2|vec3|vec4|array|atomic|storage|workgroup|read|read_write)\b/g,
-      '<span class="wg-type">$1</span>',
-    );
 }
 
 function setKernelTab(tabId: string): void {

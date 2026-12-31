@@ -1,3 +1,4 @@
+import { highlightWGSL } from "./wgsl.js";
 import { initWebGPU } from "../src/runtime/device.js";
 import { createDepth, type DepthEngine, type Mode } from "../src/depth/engine.js";
 import { createView } from "./depth-view.js";
@@ -70,7 +71,12 @@ async function boot() {
     fps = 0,
     cb = 0;
   const kernel = $<HTMLSelectElement>("kernel");
-  kernel.onchange = () => ($("wgsl").textContent = engine.steps[kernel.selectedIndex]!.wgsl);
+  function showShader() {
+    const code = $("wgsl");
+    code.innerHTML = highlightWGSL(engine.steps[kernel.selectedIndex]!.wgsl);
+    code.scrollTop = code.scrollLeft = 0;
+  }
+  kernel.onchange = showShader;
   let closed = false,
     pending = false,
     redrawId = 0,
@@ -123,7 +129,7 @@ async function boot() {
     kernel.replaceChildren(
       ...steps.map((s, i) => new Option(i + 1 + " · " + s.label + " · " + s.workgroups.join(" × "))),
     );
-    $("wgsl").textContent = steps[0]!.wgsl;
+    showShader();
     loading("Warming up the model…");
     progress.value = 98;
     // Pay cold shader costs behind the loading screen, including the render pipelines.

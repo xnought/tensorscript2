@@ -3,6 +3,7 @@
  * Runs IBM Granite-3.1-1B-A400M (32-expert Top-8 MoE, Q4_0, ~0.8 GiB VRAM)
  * 100% locally on WebGPU with live hardware timestamp-query stage traces & MoE expert routing.
  */
+import { highlightWGSL } from "./wgsl.js";
 import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 import { createUrlGgufSource } from "../src/llm/gguf.js";
 import { LlmEngine, type LlmKernelEntry, type LlmTokenTrace } from "../src/llm/engine.js";
@@ -129,21 +130,6 @@ function setBootProgress(pct: number, msg: string): void {
   bootBar.style.width = `${clamped}%`;
   bootPct.textContent = `${clamped}%`;
   bootMsg.textContent = msg;
-}
-
-function highlightWGSL(src: string): string {
-  const esc = src
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  return esc
-    .replace(/(\/\/[^\n]*)/g, `<span class="wg-cmt">$1</span>`)
-    .replace(/(@(?:group|binding|compute|workgroup_size|builtin)\b)/g, `<span class="wg-attr">$1</span>`)
-    .replace(
-      /\b(fn|let|var|if|else|for|return|select|workgroupBarrier|inverseSqrt|unpack2x16float|exp|cos|sin|pow|max|dot)\b/g,
-      `<span class="wg-kw">$1</span>`,
-    )
-    .replace(/\b(f32|u32|i32|bool|vec2|vec3|vec4|array)\b/g, `<span class="wg-type">$1</span>`);
 }
 
 function renderMoeGrid(numExperts: number, active?: readonly number[]): void {

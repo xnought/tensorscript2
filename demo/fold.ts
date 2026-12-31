@@ -1,3 +1,4 @@
+import { highlightWGSL } from "./wgsl.js";
 import { FoldEngine, type FoldKernelEntry, type FoldStage } from "../src/fold/engine.js";
 import { EsmEngine } from "../src/fold/esm.js";
 import {
@@ -772,7 +773,8 @@ function renderKernelInspector(): void {
     b.textContent = p;
     passes.appendChild(b);
   }
-  $("wgsl-view").textContent = inspectorMode === "ir" ? cur.irText : cur.wgsl.trim();
+  if (inspectorMode === "ir") $("wgsl-view").textContent = cur.irText;
+  else $("wgsl-view").innerHTML = highlightWGSL(cur.wgsl.trim());
 }
 
 function writeMetrics(extra: Record<string, unknown> = {}): void {

@@ -1,3 +1,4 @@
+import { highlightWGSL } from "./wgsl.js";
 import {
   DiffusionEngine,
   type DiffusionKernelEntry,
@@ -241,7 +242,8 @@ function renderKernelInspector() {
       span.textContent = p;
       passesEl.appendChild(span);
     }
-    $("wgsl-view").textContent = inspectorMode === "ir" ? active.irText : active.wgsl.trim();
+    if (inspectorMode === "ir") $("wgsl-view").textContent = active.irText;
+    else $("wgsl-view").innerHTML = highlightWGSL(active.wgsl.trim());
   }
 }
 
