@@ -4,6 +4,8 @@
 
 <h1 align="center">TensorScript v2</h1>
 
+<p align="center"><strong>Faster than TensorScript v1 and TensorFlow.js</strong></p>
+
 <p align="center">
   A lazy, fusing WebGPU tensor compiler, autograd engine, quantized MoE runtime, real-time depth estimator, and all-atom protein folding engine in pure TypeScript — zero runtime ML framework dependencies.<br/>
   <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
@@ -43,6 +45,8 @@
     </td>
   </tr>
 </table>
+
+[Before and after profiles, quality checks, and reproduction commands for all five demos](benchmarks/live.md)
 
 ---
 
@@ -126,27 +130,29 @@ Both models load on boot, so every sequence (presets included) is embedded and f
 
 **[TensorFlow.js](https://github.com/tensorflow/tfjs) vs. the best TensorScript v2 program found for each workload.** An LLM optimized the programs offline, testing BEAM autotuning on the target GPU. We then ran a fresh comparison with one fixed TensorScript configuration per row.
 
-Median warm latency in **milliseconds** on an Apple M3 Max, Chromium 159. Lower is faster. Speedup is TF.js time divided by TensorScript time.
+On the M3 Max, v2 was faster in [all six earlier v1 comparisons](https://github.com/xnought/tensorscript2/blob/4f5901a8c1c795f6533dfc7aa5bee68b31a981db/benchmarks/compare/m3-max.json) and nine of ten TF.js comparisons, including all four transformer blocks. The MLP was within 1%.
+
+Warm latency in **milliseconds**, shown as median ± median absolute deviation across 120 runs on an Apple M3 Max in Chromium 159. Lower is faster. Speedup divides the TF.js median by the v2 median. **Click a TensorScript time to inspect its compiled WGSL and GPU profile.**
 
 #### Operations and MLP
 
-| Workload | [TF.js](https://github.com/tensorflow/tfjs) | Best TensorScript v2 | Speedup |
+| Workload | [TF.js](https://github.com/tensorflow/tfjs) (ms) | Best TensorScript v2 (ms) | Speedup |
 |---|---:|---:|---:|
-| Elementwise chain · 1M, 4 ops | 0.465 | **0.365** | 1.27× |
-| Matmul · 512² | 0.400 | **0.365** | 1.10× |
-| Matmul · 1024² | 1.065 | **0.940** | 1.13× |
-| Row sum · 1024×1024 | 0.295 | **0.278** | 1.06× |
-| Softmax · 1024×512 | 0.295 | **0.280** | 1.05× |
-| ReLU MLP · 256×512→512→256 | 0.405 | **0.395** | 1.03× |
+| Elementwise chain · 1M, 4 ops | 0.515 ± 0.055 | **[0.380 ± 0.045](https://xnought.github.io/tensorscript2/kernels.html?workload=chain)** | 1.36× |
+| Matmul · 512² | 0.425 ± 0.025 | **[0.375 ± 0.023](https://xnought.github.io/tensorscript2/kernels.html?workload=mm512)** | 1.13× |
+| Matmul · 1024² | 1.070 ± 0.053 | **[0.905 ± 0.035](https://xnought.github.io/tensorscript2/kernels.html?workload=mm1024)** | 1.18× |
+| Row sum · 1024×1024 | 0.295 ± 0.015 | **[0.270 ± 0.015](https://xnought.github.io/tensorscript2/kernels.html?workload=sum)** | 1.09× |
+| Softmax · 1024×512 | 0.300 ± 0.020 | **[0.275 ± 0.025](https://xnought.github.io/tensorscript2/kernels.html?workload=softmax)** | 1.09× |
+| ReLU MLP · 256×512→512→256 | **0.460 ± 0.045** | [0.463 ± 0.048](https://xnought.github.io/tensorscript2/kernels.html?workload=mlp) | 0.99× |
 
 #### Transformer blocks
 
-| Workload | [TF.js](https://github.com/tensorflow/tfjs) | Best TensorScript v2 | Speedup |
+| Workload | [TF.js](https://github.com/tensorflow/tfjs) (ms) | Best TensorScript v2 (ms) | Speedup |
 |---|---:|---:|---:|
-| Residual + LayerNorm · 1024×512 | 0.525 | **0.305** | 1.72× |
-| Attention · 8 heads × 256 tokens × 64 | 0.510 | **0.350** | 1.46× |
-| Pre-norm FFN + residual · 512→2048→512 | 0.950 | **0.780** | 1.22× |
-| Full encoder block · 256 tokens, width 512 | 1.260 | **1.203** | 1.05× |
+| Residual + LayerNorm · 1024×512 | 0.588 ± 0.053 | **[0.330 ± 0.025](https://xnought.github.io/tensorscript2/kernels.html?workload=residualNorm)** | 1.78× |
+| Attention · 8 heads × 256 tokens × 64 | 0.585 ± 0.055 | **[0.373 ± 0.023](https://xnought.github.io/tensorscript2/kernels.html?workload=attention)** | 1.57× |
+| Pre-norm FFN + residual · 512→2048→512 | 1.000 ± 0.080 | **[0.765 ± 0.050](https://xnought.github.io/tensorscript2/kernels.html?workload=ffn)** | 1.31× |
+| Full encoder block · 256 tokens, width 512 | 1.328 ± 0.078 | **[1.240 ± 0.063](https://xnought.github.io/tensorscript2/kernels.html?workload=encoder)** | 1.07× |
 
 Both sides used identical FP32 inputs on the same WebGPU device, with 120 samples per cell and full output checks against a float64 reference. TF.js 4.22 runs eagerly and v2 replays a compiled program. Timings include submission through GPU completion and exclude setup, tuning and readback.
 

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TensorScript v2 · WebGPU kernel inspector</title>
+  <link rel="icon" href="./logo.svg" />
+  <link rel="stylesheet" href="./wgsl.css" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap" />
+  <style>
+    :root { color-scheme: dark; --green: #7ee787; --line: #23432c; --dim: #91b99b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: #d2ecd5; font: 14px/1.45 "Share Tech Mono", monospace; background: #020403; }
+    main { max-width: 1480px; margin: auto; padding: 18px 3vw; }
+    header, .bar, label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    header, .bar { justify-content: space-between; }
+    h1 { display: flex; align-items: center; gap: 12px; color: var(--green); font: 32px/1 VT323, monospace; margin: 0; }
+    a { color: var(--green); text-underline-offset: 3px; }
+    button, select { background: #071009; color: var(--green); font: inherit; border: 1px solid #386743; padding: 7px 12px; cursor: pointer; border-radius: 0; }
+    select { max-width: 100%; padding-right: 32px; appearance: none; background: #071009 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%237ee787'/%3E%3C/svg%3E") no-repeat right 11px center; }
+    label, p, .bar { color: var(--dim); }
+    .controls { margin: 20px 0 12px; }
+    .layout { display: grid; grid-template-columns: 270px minmax(0,1fr); border: 1px solid var(--line); }
+    aside, section { background: #050b06; min-width: 0; }
+    aside { border-right: 1px solid var(--line); }
+    .head { border-bottom: 1px solid var(--line); padding: 9px 14px; min-height: 55px; }
+    #steps button { display: flex; justify-content: space-between; gap: 14px; width: 100%; padding: 12px 14px; border: 0; border-bottom: 1px solid var(--line); color: #c5dbc8; background: transparent; }
+    #steps button[aria-pressed=true], button:hover, #steps button:hover { color: var(--green); background: #0f2515; }
+    #steps button[aria-pressed=true] { box-shadow: inset 3px 0 var(--green); }
+    pre { margin: 0; padding: 16px; height: max(48vh, calc(100dvh - 265px)); overflow: auto; font: 13px/1.6 ui-monospace, monospace; tab-size: 2; }
+    #steps { max-height: calc(100dvh - 265px); overflow: auto; }
+    #latency { color: var(--green); }
+    @media(max-width: 800px) {
+      .layout { display: block; }
+      aside { border: 0; }
+      #steps { display: flex; max-height: none; }
+      #steps button { flex: none; width: auto; white-space: nowrap; }
+      h1 { font-size: 24px; }
+      pre { font-size: 12px; height: 55dvh; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1><img src="./logo.svg" width="38" height="38" alt="">TENSORSCRIPT_V2 // WGSL</h1>
+      <a href="https://github.com/xnought/tensorscript2#webgpu-benchmarks">BACK TO BENCHMARKS ↗</a>
+    </header>
+    <div class="bar controls">
+      <label>WORKLOAD <select id="workload"></select></label>
+      <label>TRIAL <select id="trial"></select></label>
+      <span id="latency"></span>
+    </div>
+    <div class="layout">
+      <aside>
+        <div class="bar head"><span>DISPATCH ORDER</span><span>GPU µs</span></div>
+        <nav id="steps" aria-label="Dispatches"></nav>
+      </aside>
+      <section>
+        <div class="bar head"><span id="meta"></span><button id="copy">COPY WGSL</button></div>
+        <pre id="wgsl" tabindex="0" aria-label="Compiled shader"></pre>
+      </section>
+    </div>
+    <p id="note"></p>
+  </main>
+  <script type="module" src="./kernels.ts"></script>
+</body>
+</html>

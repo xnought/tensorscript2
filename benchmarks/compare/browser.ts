@@ -11,7 +11,13 @@ interface Runner {
   release(): void;
   dispose(): void;
   dispatches?: number;
-  profile?(): Promise<unknown>;
+  profile?(): Promise<{
+    source: string;
+    grid: readonly number[];
+    origin: string;
+    wg: string | undefined;
+    ms: number | null;
+  }[]>;
 }
 
 const tfOps: Ops<tf.Tensor> = {
@@ -54,16 +60,21 @@ async function tensorscript(ctx: RuntimeContext, name: Case, data: Inputs): Prom
     dispatches: compiled.steps.length,
     async profile() {
       const times = compiled.steps.map(() => 0);
+      let profiled = true;
       for (let i = 0; i < 8; i++) {
         const batch = await compiled.run(true);
-        if (!batch.perKernelGpuMs) return null;
+        if (!batch.perKernelGpuMs) {
+          profiled = false;
+          break;
+        }
         batch.perKernelGpuMs.forEach((ms, j) => (times[j]! += ms / 8));
       }
       return compiled.steps.map((s, i) => ({
+        source: s.wgsl,
         grid: s.workgroups,
-        origin: compiled.origins[i],
+        origin: compiled.origins[i]!,
         wg: s.wgsl.match(/@workgroup_size\(([^)]+)/)?.[1],
-        ms: times[i],
+        ms: profiled ? times[i]! : null,
       }));
     },
     async submit() {
@@ -112,6 +123,7 @@ export async function run() {
     rounds = 40;
   if (!crossOriginIsolated) throw Error("High resolution timers unavailable");
   const results = [];
+  const shaders: string[] = [];
   device.pushErrorScope("validation");
   const { vendor, architecture, device: gpu, description } = device.adapterInfo;
   const info = {
@@ -153,7 +165,11 @@ export async function run() {
       await runner.submit();
       verify(await runner.read(), expected, name + "/" + label);
       runner.release();
-      const profile = await runner.profile?.();
+      const profile = (await runner.profile?.())?.map(({ source, ...info }) => {
+        let shader = shaders.indexOf(source);
+        if (shader === -1) shader = shaders.push(source) - 1;
+        return { ...info, shader };
+      });
       runner.dispose();
       const sorted = [...times].sort((a, b) => a - b);
       const p50 = (sorted[rounds / 2 - 1]! + sorted[rounds / 2]!) / 2;
@@ -176,5 +192,5 @@ export async function run() {
   if (error) throw Error(error.message);
   tf.removeBackend("webgpu");
   ctx.destroy();
-  return { info, settings, warmups, rounds, results };
+  return { info, settings, warmups, rounds, results, shaders };
 }
