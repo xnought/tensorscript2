@@ -82,7 +82,7 @@ try {
       const n = samples.length / 2;
       medians[label] = (samples[n - 1]! + samples[n]!) / 2;
     }
-    const ratio = medians.tfjs! / (medians.agent ?? medians.beam!);
+    const ratio = medians.tfjs! / medians.agent!;
     return { name, ...medians, ratio };
   });
   console.table(summary);

@@ -211,7 +211,9 @@ export async function run() {
     const inputs = fixture(name);
     const expected = reference(name, inputs);
     const blocks = ["residualNorm", "attention", "ffn", "encoder"].includes(name);
-    const labels = blocks ? ["tfjs", "default", "beam", "agent", "specialized"] : ["tfjs", "v1", "default", "beam"];
+    const labels = blocks
+      ? ["tfjs", "default", "beam", "agent", "specialized"]
+      : ["tfjs", "v1", "default", "beam", "agent"];
     const runners = [];
     for (const label of labels) {
       const start = performance.now();
@@ -230,10 +232,10 @@ export async function run() {
     }
     // Balance positions and preceding runners with a Williams design.
     // For odd sizes, include the reverse of each rotation too.
-    const order = blocks ? [0, 1, 4, 2, 3] : [0, 1, 3, 2];
+    const order = [0, 1, 4, 2, 3];
     const reversed = [...order].reverse();
     for (let i = -warmups; i < rounds; i++) {
-      const row = blocks && i % 10 >= 5 ? reversed : order;
+      const row = i % 10 >= 5 ? reversed : order;
       for (const offset of row) {
         const { runner, times } = runners[(i + warmups + offset) % runners.length]!;
         const start = performance.now();
