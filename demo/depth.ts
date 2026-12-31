@@ -18,6 +18,7 @@ function status(s: string) {
 const progress = $<HTMLProgressElement>("progress");
 const loading = (s: string) => ($("loading").textContent = s);
 const params = new URLSearchParams(location.search);
+const compiler = { vanilla: params.get("vanilla") === "1", autotune: params.get("beam") === "1" };
 const MODEL =
   "https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf/resolve/5426e4f0f36572d16453bbda7a8389317b1bef99/model.safetensors";
 async function download() {
@@ -115,7 +116,8 @@ async function boot() {
       ctx.executor.clearCache();
     }
     device.pushErrorScope("validation");
-    engine = await createDepth(ctx, bytes, mode.value as Mode);
+    if (compiler.autotune) loading("Benchmarking TensorScript kernels on this GPU…");
+    engine = await createDepth(ctx, bytes, mode.value as Mode, false, compiler);
     view = createView(device, engine, canvases);
     const err = await device.popErrorScope();
     if (err) throw Error(err.message);
@@ -126,8 +128,13 @@ async function boot() {
     $("mem").textContent = (ctx.bufferPool.getStats().activeBytes / 2 ** 20).toFixed(1) + " MiB";
     $("dispatch").textContent = String(steps.length);
     $("flags").textContent = ctx.hasSubgroups ? "SUBGROUPS ON" : "PORTABLE";
+    $("compiler").textContent =
+      `${engine.generated} GENERIC · ${steps.length - engine.generated} SPECIALIZED · AUTOTUNE ${compiler.autotune ? "ON" : "OFF"}`;
     kernel.replaceChildren(
-      ...steps.map((s, i) => new Option(i + 1 + " · " + s.label + " · " + s.workgroups.join(" × "))),
+      ...steps.map(
+        (s, i) =>
+          new Option(i + 1 + " · " + s.label + " · " + engine.origins[i] + " · " + s.workgroups.join(" × ")),
+      ),
     );
     showShader();
     loading("Warming up the model…");
@@ -194,6 +201,9 @@ async function boot() {
       $("ms").textContent = ms.toFixed(1) + " ms";
       $("metrics").textContent = JSON.stringify({
         mode: mode.value,
+        generated: engine.generated,
+        dispatches: engine.steps.length,
+        autotune: compiler.autotune,
         source: stream ? "camera" : source === video ? "video" : "image",
         frames,
         ms,
