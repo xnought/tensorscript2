@@ -1,6 +1,6 @@
 # Live monocular depth
 
-Run `pnpm dev` and open [depth.html](http://localhost:5173/depth.html) in a WebGPU browser. The demo downloads [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf) (Apache 2.0, 99.2 MB) and starts with the bundled train photograph. Use **Start Camera** on localhost or HTTPS, or open an image or video. The app processes frames locally. Freeze pauses predictions while the camera stays on. Stop Camera releases the track and returns to the sample.
+Run `pnpm dev` and open [depth.html](http://localhost:5173/depth.html) in a WebGPU browser. The demo downloads [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf) (Apache 2.0, 99.2 MB) and requests camera access automatically on localhost or HTTPS. If access is denied or unavailable, the sample remains visible. Use **Start Camera** to retry, or open an image or video. Add `?camera=0` to skip the automatic request. The app processes frames locally. Freeze pauses predictions while the camera stays on. Stop Camera releases the track and returns to the sample.
 
 **Inferno** maps near surfaces to yellow and far surfaces to dark purple. Grayscale uses white for near. The RGB preview, depth and cloud use the same centered crop. Drag the cloud to orbit it, scroll to zoom, and adjust relief to exaggerate depth. PLY exports colored points in relative units. The virtual camera uses an approximate field of view. Single-frame depth cannot recover occluded surfaces, so gaps appear when orbiting. This is unsuitable for physical distance measurements.
 
@@ -53,12 +53,12 @@ With Chromium installed via `pnpm exec playwright install chromium`, run a camer
 
 ```sh
 ffmpeg -framerate 30 -i demo/public/datasets/train/img_%02d.jpg -vf scale=1280:720 -pix_fmt yuv420p -y .cache/train.y4m
-pnpm tsx scripts/browser-verify.ts --page 'depth.html?local=1' --viewport 1280x960 \
+pnpm tsx scripts/browser-verify.ts --page 'depth.html?local=1&camera=0' --viewport 1280x960 \
   --select '#mode=balanced' --camera-file .cache/train.y4m --click '#camera' \
   --wait-metrics '"source":"camera"' --wait-ms 750 --measure-frames 660 --timeout 60000
 
 ffmpeg -framerate 30 -i demo/public/datasets/train/img_%02d.jpg -c:v libvpx-vp9 -crf 22 -b:v 0 -y .cache/train.webm
-pnpm tsx scripts/browser-verify.ts --page 'depth.html?local=1' --viewport 1280x960 \
+pnpm tsx scripts/browser-verify.ts --page 'depth.html?local=1&camera=0' --viewport 1280x960 \
   --upload '#file=.cache/train.webm' --wait-metrics '"source":"video"' \
   --wait-ms 750 --measure-frames 160 --timeout 60000
 ```

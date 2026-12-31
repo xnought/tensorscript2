@@ -231,6 +231,7 @@ async function boot() {
     button("camera").textContent = "START CAMERA";
     button("camera").classList.remove("on");
   }
+  let cameraRequest = 0;
   const updateControls = () => {
     mode.disabled = changing || frozen;
     for (const id of ["sample", "open", "camera", "save"]) button(id).disabled = changing;
@@ -238,6 +239,15 @@ async function boot() {
     button("freeze").disabled = changing || source !== video;
     button("freeze").textContent = frozen ? "RESUME" : "FREEZE";
   };
+  function sourceError(e: unknown) {
+    const reason =
+      e instanceof DOMException && e.name === "NotAllowedError"
+        ? "Allow camera access in your browser or open a local image or video."
+        : e instanceof Error
+          ? e.message
+          : String(e);
+    status("SOURCE UNAVAILABLE · " + reason);
+  }
   async function change(action: () => Promise<void>) {
     if (changing || closed) return;
     changing = true;
@@ -259,13 +269,7 @@ async function boot() {
       if (!view || !$("boot").hidden) throw e;
       stop();
       await frame();
-      const reason =
-        e instanceof DOMException && e.name === "NotAllowedError"
-          ? "Allow camera access in your browser or open a local image or video."
-          : e instanceof Error
-            ? e.message
-            : String(e);
-      status("SOURCE UNAVAILABLE · " + reason);
+      sourceError(e);
     } finally {
       changing = false;
       updateControls();
@@ -279,36 +283,57 @@ async function boot() {
     $("boot").hidden = true;
     document.body.dataset.ready = "true";
   }
-  const switchSource = (fn: () => Promise<void>) =>
+  const switchSource = (fn: () => Promise<void>) => {
+    cameraRequest++;
     void change(async () => {
       stop();
       await fn();
     }).catch(fatal);
+  };
   button("sample").onclick = () => switchSource(async () => {});
-  button("camera").onclick = () => {
-    if (stream) {
-      button("sample").click();
-      return;
-    }
-    switchSource(async () => {
-      status("WAITING FOR CAMERA PERMISSION…");
+  async function startCamera() {
+    if (closed || changing) return;
+    const request = ++cameraRequest;
+    // Permission can stay pending indefinitely. Keep Sample and Open File usable.
+    mode.disabled = button("camera").disabled = button("freeze").disabled = true;
+    status("WAITING FOR CAMERA PERMISSION…");
+    let camera: MediaStream;
+    try {
       if (!navigator.mediaDevices?.getUserMedia) throw Error("Camera requires HTTPS or localhost.");
-      stream = await navigator.mediaDevices.getUserMedia({
+      camera = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, facingMode: "user" },
       });
-      if (closed) {
-        stop();
-        return;
+    } catch (err) {
+      if (!closed && request === cameraRequest) {
+        updateControls();
+        sourceError(err);
       }
-      video.srcObject = stream;
+      return;
+    }
+    if (closed || request !== cameraRequest) {
+      camera.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    void change(async () => {
+      stop();
+      stream = camera;
+      video.srcObject = camera;
       await video.play();
-      stream.getVideoTracks()[0]!.onended = () => button("sample").click();
+      camera.getVideoTracks()[0]!.onended = () => button("sample").click();
       source = video;
       $("source").textContent = "WEBCAM · MIRRORED";
       button("camera").textContent = "STOP CAMERA";
       button("camera").classList.add("on");
-    });
+    })
+      .catch(fatal)
+      .finally(() => {
+        if (stream !== camera) camera.getTracks().forEach((track) => track.stop());
+      });
+  }
+  button("camera").onclick = () => {
+    if (stream) button("sample").click();
+    else void startCamera();
   };
   const file = $<HTMLInputElement>("file");
   button("open").onclick = () => file.click();
@@ -419,5 +444,6 @@ async function boot() {
     if (e.persisted) location.reload();
   });
   await change(build);
+  if (params.get("camera") !== "0") void startCamera();
 }
 void boot().catch(fatal);
