@@ -30,17 +30,15 @@
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
+    <td width="50%" align="center">
       <b><a href="https://xnought.github.io/tensorscript2/diffusion.html">Live Diffusion &amp; Internals (SD-Turbo 512×512)</a></b><br/>
-      <sub>574 ms/img (1-step) · 57 ms TAESD · live zₜ noise→image trajectory · 20-head UNet cross-attention token heatmaps</sub><br/><br/>
-      <a href="https://xnought.github.io/tensorscript2/diffusion.html"><img src="assets/diffusion-demo.gif" alt="SD-Turbo live WebGPU text-to-image diffusion with denoising trajectory and cross-attention heatmaps" width="88%" /></a>
+      <sub>574 ms/img (1-step) · 57 ms TAESD · live trajectory &amp; cross-attention maps</sub><br/><br/>
+      <a href="https://xnought.github.io/tensorscript2/diffusion.html"><img src="assets/diffusion-demo.gif" alt="SD-Turbo live WebGPU text-to-image diffusion with denoising trajectory and cross-attention heatmaps" width="100%" /></a>
     </td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">
+    <td width="50%" align="center">
       <b><a href="#protein-folding-simplefold--esm2">Protein Folding &amp; Internals (SimpleFold-100M + ESM2-3B)</a></b><br/>
-      <sub>sequence → all-atom structure in 26–151 ms · 0.3–0.8 Å Cα RMSD vs crystal structures · live noise→fold trajectory · residue attention vs contact map</sub><br/><br/>
-      <a href="#protein-folding-simplefold--esm2"><img src="assets/fold-demo.gif" alt="SimpleFold protein folding in WebGPU: noise-to-structure trajectory, attention and distance maps" width="88%" /></a>
+      <sub>26–151 ms per fold · 0.3–0.8 Å Cα RMSD vs crystal structures</sub><br/><br/>
+      <a href="#protein-folding-simplefold--esm2"><img src="assets/fold-demo.gif" alt="Lysozyme folding from noise to a predicted structure in WebGPU" width="100%" /></a>
     </td>
   </tr>
 </table>
