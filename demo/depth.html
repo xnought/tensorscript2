@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TensorScript v2 — Live monocular depth</title>
+    <link rel="icon" href="./logo.svg" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --dim: #90b799;
+        --green: #7ee787;
+        --line: #21472d;
+        --panel: #050a07;
+      }
+      * {
+        box-sizing: border-box;
+        border-radius: 0;
+      }
+      body {
+        margin: 0;
+        background: #020403;
+        color: #c7ecd0;
+        font:
+          14px "Share Tech Mono",
+          monospace;
+        background-image:
+          linear-gradient(#17331e36 1px, transparent 1px),
+          linear-gradient(90deg, #17331e36 1px, transparent 1px);
+        background-size: 24px 24px;
+      }
+      main {
+        max-width: 1600px;
+        margin: auto;
+        padding: 16px;
+        display: grid;
+        gap: 12px;
+      }
+      header,
+      section,
+      footer {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        min-width: 0;
+      }
+      header,
+      footer {
+        padding: 14px 16px;
+      }
+      .row,
+      nav,
+      .tools,
+      h2,
+      .bar,
+      footer {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .row,
+      footer,
+      h2 {
+        justify-content: space-between;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      h1 {
+        margin: 0;
+        color: var(--green);
+        font:
+          30px/1 "VT323",
+          monospace;
+        letter-spacing: 1px;
+      }
+      small,
+      nav,
+      footer,
+      .bar,
+      .hint,
+      h2 span {
+        color: var(--dim);
+        font-size: 12px;
+      }
+      button,
+      select,
+      nav a,
+      summary {
+        font: inherit;
+        color: var(--green);
+        background: #020604;
+        border: 1px solid #33633e;
+        padding: 7px 10px;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      nav a {
+        color: var(--dim);
+      }
+      button:disabled,
+      select:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
+      button:hover,
+      nav a:hover,
+      nav a.active,
+      select:hover,
+      button[aria-pressed="true"] {
+        background: #102918;
+        color: #adffbc;
+      }
+      #camera {
+        background: var(--green);
+        color: #021807;
+        font-weight: bold;
+        padding-inline: 16px;
+      }
+      #camera.on {
+        color: #ffc574;
+        background: #2d2008;
+        border-color: #ffad47;
+      }
+      .tools {
+        margin-top: 14px;
+      }
+      .tools label {
+        color: var(--dim);
+        margin-left: auto;
+        font-size: 12px;
+      }
+      .views,
+      .stats {
+        display: grid;
+        grid-template-columns: 1fr 2fr;
+        gap: 12px;
+        min-width: 0;
+      }
+      .stack {
+        display: grid;
+        gap: 12px;
+        min-width: 0;
+      }
+      h2 {
+        font:
+          14px "Share Tech Mono",
+          monospace;
+        letter-spacing: 1px;
+        margin: 0;
+        border-bottom: 1px solid var(--line);
+        color: var(--green);
+        padding: 9px 12px;
+      }
+      h2 select {
+        font-size: 12px;
+        padding: 2px 5px;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        aspect-ratio: 12/7;
+        background: #000;
+      }
+      #scene {
+        display: flex;
+        flex-direction: column;
+      }
+      #stage {
+        flex: 1;
+        min-height: 280px;
+        position: relative;
+        background:
+          radial-gradient(ellipse, #0a1c11, transparent 80%), linear-gradient(#17331e66 1px, transparent 1px),
+          linear-gradient(90deg, #17331e66 1px, transparent 1px);
+        background-size:
+          auto,
+          32px 32px,
+          32px 32px;
+      }
+      #cloud {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        cursor: grab;
+        touch-action: none;
+        background: transparent;
+      }
+      #cloud:active {
+        cursor: grabbing;
+      }
+      .hint {
+        position: absolute;
+        left: 12px;
+        bottom: 10px;
+        background: #000b;
+        pointer-events: none;
+        padding: 3px 5px;
+      }
+      .bar {
+        padding: 9px 12px;
+        border-top: 1px solid var(--line);
+      }
+      .bar button {
+        font-size: 12px;
+        padding: 5px 8px;
+      }
+      #ramp {
+        height: 9px;
+        flex: 1;
+        background: linear-gradient(
+          to right,
+          #000004,
+          #200c4a,
+          #57106e,
+          #8a226a,
+          #bc3754,
+          #e35933,
+          #f98c0a,
+          #f9c932,
+          #fcffa4
+        );
+      }
+      input {
+        accent-color: var(--green);
+        width: clamp(75px, 8vw, 130px);
+      }
+      label {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      #numbers {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+      }
+      #numbers div {
+        padding: 10px 12px;
+        border: 1px solid #14291b;
+      }
+      strong {
+        display: block;
+        font:
+          28px/1 "VT323",
+          monospace;
+        color: var(--green);
+      }
+      #timing {
+        padding: 8px 12px;
+      }
+      #timing div {
+        display: grid;
+        grid-template-columns: 100px 1fr 76px;
+        align-items: center;
+        gap: 12px;
+        margin: 5px 0;
+        font-size: 12px;
+      }
+      #timing i {
+        background: #15281a;
+        height: 5px;
+      }
+      #timing b {
+        display: block;
+        background: var(--green);
+        height: 100%;
+      }
+      #timing span {
+        text-align: right;
+      }
+      summary {
+        border-width: 1px 0 0;
+        font-size: 12px;
+      }
+      pre {
+        overflow: auto;
+        max-height: 320px;
+        padding: 8px;
+        font-size: 12px;
+      }
+      #status {
+        color: var(--green);
+      }
+      #kernel {
+        max-width: 100%;
+      }
+      #boot {
+        position: fixed;
+        inset: 0;
+        background: #020403f5;
+        display: grid;
+        place-items: center;
+        z-index: 2;
+      }
+      #boot[hidden] {
+        display: none;
+      }
+      #boot section {
+        width: min(90vw, 460px);
+        padding: 24px;
+      }
+      progress {
+        width: 100%;
+        height: 8px;
+        accent-color: var(--green);
+      }
+      @media (max-width: 950px) {
+        .views,
+        .stats {
+          grid-template-columns: 1fr;
+        }
+        .stack {
+          grid-template-columns: 1fr 1fr;
+        }
+        #stage {
+          min-height: 50vw;
+        }
+        .tools label {
+          margin-left: 0;
+        }
+        nav {
+          gap: 4px;
+        }
+        nav a {
+          padding: 5px;
+        }
+      }
+      @media (max-width: 600px) {
+        main {
+          padding: 6px;
+          gap: 6px;
+        }
+        .views,
+        .stack,
+        .stats {
+          gap: 6px;
+        }
+        header {
+          padding: 10px;
+        }
+        h1 {
+          font-size: 22px;
+        }
+        h2,
+        .bar,
+        small,
+        nav,
+        h2 span {
+          font-size: 10px;
+          letter-spacing: 0;
+        }
+        h2,
+        .bar {
+          padding: 6px;
+        }
+        .stack h2 {
+          min-height: 56px;
+          align-content: center;
+          gap: 4px;
+        }
+        .tools {
+          font-size: 12px;
+        }
+        .tools button {
+          padding: 7px;
+        }
+        #stage {
+          min-height: 65vw;
+        }
+        #source {
+          max-width: 100px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .hint {
+          font-size: 10px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="boot">
+      <section>
+        <h1>TENSORSCRIPT_V2 // DEPTH</h1>
+        <p id="loading">Initializing WebGPU…</p>
+        <progress id="progress" max="100"></progress>
+      </section>
+    </div>
+    <main>
+      <header>
+        <div class="row">
+          <div class="brand">
+            <img src="./logo.svg" width="42" alt="" />
+            <div>
+              <h1>TENSORSCRIPT_V2 // DEPTH</h1>
+              <small>DEPTH ANYTHING V2 SMALL · 24.8M PARAMETERS · LOCAL WEBGPU</small>
+            </div>
+          </div>
+          <nav>
+            <a href="./index.html">3DGS TRAINER</a><a href="./chat.html">MOE CHAT</a
+            ><a href="./diffusion.html">DIFFUSION</a><a href="./fold.html">FOLD</a
+            ><a class="active" href="./depth.html">DEPTH</a>
+          </nav>
+        </div>
+        <div class="tools">
+          <button id="camera">START CAMERA</button><button id="sample">SAMPLE</button
+          ><button id="open">OPEN IMAGE / VIDEO</button>
+          <input type="file" id="file" hidden accept="image/*,video/*" />
+          <button id="freeze" disabled>FREEZE</button>
+          <label for="mode">INPUT SIZE</label>
+          <select id="mode">
+            <option value="fast">FAST · 224 × 126</option>
+            <option selected value="balanced">BALANCED · 336 × 196</option>
+            <option value="quality">QUALITY · 448 × 252</option>
+          </select>
+        </div>
+        <div id="notice" role="alert" style="color: #ffc574; margin-top: 10px" hidden></div>
+      </header>
+      <div class="views">
+        <div class="stack">
+          <section>
+            <h2>RGB INPUT <span id="source">TRAIN · SAMPLE</span></h2>
+            <canvas id="rgb" aria-label="Input image"></canvas>
+          </section>
+          <section>
+            <h2>
+              RELATIVE DEPTH
+              <select id="palette" aria-label="Depth colors">
+                <option>INFERNO</option>
+                <option>GRAYSCALE</option>
+              </select>
+            </h2>
+            <canvas id="depth" aria-label="Relative inverse depth"></canvas>
+            <div class="bar">
+              FAR
+              <div id="ramp"></div>
+              NEAR
+            </div>
+          </section>
+        </div>
+        <section id="scene">
+          <h2>3D POINT CLOUD <span id="count"></span></h2>
+          <div id="stage">
+            <canvas id="cloud" aria-label="Interactive point cloud"></canvas>
+            <div class="hint">DRAG TO ORBIT · SCROLL TO ZOOM · RELATIVE SCALE</div>
+          </div>
+          <div class="bar">
+            <button id="reset">RESET VIEW</button><button aria-pressed="false" id="color">DEPTH COLORS</button>
+            <label>RELIEF <input id="gain" type="range" min="0" max="2" step=".05" value="1" /></label>
+            <label>POINT SIZE <input id="radius" type="range" min=".25" max="2" step=".05" value=".8" /></label>
+            <button id="save">EXPORT PLY</button>
+          </div>
+        </section>
+      </div>
+      <div class="stats">
+        <section>
+          <h2>PERFORMANCE <span id="flags"></span></h2>
+          <div id="numbers">
+            <div><small>DEPTH FPS</small><strong id="fps">—</strong></div>
+            <div><small>FRAME TIME</small><strong id="ms">—</strong></div>
+            <div><small>MODEL BUFFERS</small><strong id="mem">—</strong></div>
+            <div><small>DISPATCHES</small><strong id="dispatch"></strong></div>
+          </div>
+        </section>
+        <section>
+          <h2>MODEL GPU TIME <span id="total"></span></h2>
+          <div id="timing"></div>
+          <details>
+            <summary>COMPILED KERNELS / WGSL</summary>
+            <div class="bar"><select id="kernel" aria-label="Kernel"></select></div>
+            <pre id="wgsl"></pre>
+          </details>
+        </section>
+      </div>
+      <footer><span id="status" role="status"></span><span>CAMERA AND FILES STAY ON THIS DEVICE</span></footer>
+    </main>
+    <video hidden muted playsinline loop id="video"></video>
+    <div hidden id="metrics"></div>
+    <script type="module" src="./depth.ts"></script>
+  </body>
+</html>

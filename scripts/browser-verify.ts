@@ -1,5 +1,5 @@
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { chromium } from "playwright";
 import { createServer, type ViteDevServer } from "vite";
 
@@ -9,6 +9,10 @@ interface CliOpts {
   waitFor: string;
   waitMs: number;
   headed: boolean;
+  fakeCamera?: boolean;
+  cameraFile?: string;
+  measureFrames?: number;
+  upload?: { selector: string; path: string };
   timeoutMs: number;
   clicks: string[];
   selects: { selector: string; value: string }[];
@@ -43,6 +47,21 @@ function parseArgs(argv: string[]): CliOpts {
     else if (a === "--wait-for" && argv[i + 1]) opts.waitFor = argv[++i]!;
     else if (a === "--wait-ms" && argv[i + 1]) opts.waitMs = Number(argv[++i]!);
     else if (a === "--timeout" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]!);
+    else if (a === "--camera-file" && argv[i + 1]) {
+      opts.cameraFile = resolve(argv[++i]!);
+      opts.fakeCamera = true;
+    }
+    else if (a === "--measure-frames" && argv[i + 1]) {
+      opts.measureFrames = Number(argv[++i]!);
+      if (!Number.isInteger(opts.measureFrames) || opts.measureFrames < 2) throw Error("Expected at least 2 frames");
+    }
+    else if (a === "--fake-camera") opts.fakeCamera = true;
+    else if (a === "--upload" && argv[i + 1]) {
+      const raw = argv[++i]!;
+      const eq = raw.indexOf("=");
+      if (eq < 1) throw Error("--upload expects selector=path");
+      opts.upload = { selector: raw.slice(0, eq), path: raw.slice(eq + 1) };
+    }
     else if (a === "--headed") opts.headed = true;
     else if (a === "--page" && argv[i + 1]) opts.page = argv[++i]!;
     else if (a === "--wait-metrics" && argv[i + 1]) opts.waitMetrics = argv[++i]!;
@@ -94,6 +113,8 @@ async function main() {
   const browser = await chromium.launch({
     headless: !opts.headed,
     args: [
+      ...(opts.fakeCamera ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] : []),
+      ...(opts.cameraFile ? [`--use-file-for-fake-video-capture=${opts.cameraFile}`] : []),
       "--enable-unsafe-webgpu",
       "--enable-features=Vulkan,UseSkiaRenderer",
       "--use-angle=metal",
@@ -147,6 +168,7 @@ async function main() {
       console.log(`Filling ${fill.selector} (${fill.value.length} chars)...`);
       await page.fill(fill.selector, fill.value);
     }
+    if (opts.upload) await page.setInputFiles(opts.upload.selector, opts.upload.path);
     for (const selector of opts.clicks) {
       console.log(`Clicking ${selector}...`);
       await page.click(selector);
@@ -162,6 +184,37 @@ async function main() {
 
     if (opts.waitMs > 0) {
       await page.waitForTimeout(opts.waitMs);
+    }
+
+    if (opts.measureFrames) {
+      // Sample the application's completed-frame notifications, independently of display refresh.
+      const result = await page.evaluate(({ count, timeout }) => new Promise((done, reject) => {
+        const metrics = document.getElementById("metrics")!;
+        const times: number[] = [];
+        const buffers = new Set<number>();
+        let start = 0, last = -1;
+        const timer = setTimeout(() => {
+          observer.disconnect();
+          reject(Error(`Only ${times.length} frames completed`));
+        }, timeout);
+        const observer = new MutationObserver(() => {
+          const { frames, ms, buffers: live } = JSON.parse(metrics.textContent!);
+          if (frames === last || !Number.isFinite(ms)) return;
+          if (!times.length) start = performance.now();
+          last = frames;
+          times.push(ms);
+          buffers.add(live);
+          if (times.length === count) {
+            const fps = (count - 1) * 1000 / (performance.now() - start);
+            clearTimeout(timer);
+            observer.disconnect();
+            times.sort((a, b) => a - b);
+            done({ count, fps, p50: times[Math.floor(count * .5)], p95: times[Math.floor(count * .95)], buffers: [...buffers] });
+          }
+        });
+        observer.observe(metrics, { childList: true });
+      }), { count: opts.measureFrames, timeout: opts.timeoutMs });
+      console.log("Completed frames:", result);
     }
 
     for (const drag of opts.drags) {

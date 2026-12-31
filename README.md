@@ -143,6 +143,7 @@ pnpm dev
 - **MoE Chat (OLMoE-1B-7B-0125)**: `http://localhost:5173/chat.html?model=olmoe`
 - **Live Diffusion + Internals (SD-Turbo 512×512)**: `http://localhost:5173/diffusion.html`
 - **Protein Folding + Internals (SimpleFold-100M)**: `http://localhost:5173/fold.html`
+- **[Live webcam depth and 3D point clouds](benchmarks/depth.md)** with Depth Anything V2 Small at `http://localhost:5173/depth.html`
 
 ```bash
 pnpm test       # unit, gradcheck & reference-parity tests (0 GPU buffer leaks)
