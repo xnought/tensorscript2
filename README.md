@@ -9,7 +9,8 @@
   <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b> ·
-  <b><a href="https://xnought.github.io/tensorscript2/depth.html">Webcam Depth</a></b>
+  <b><a href="https://xnought.github.io/tensorscript2/depth.html">Webcam Depth</a></b> ·
+  <b><a href="https://xnought.github.io/tensorscript2/fold.html">Protein Folding</a></b>
 </p>
 
 ---
@@ -36,9 +37,9 @@
       <a href="https://xnought.github.io/tensorscript2/depth.html"><img src="assets/depth-interface.gif" alt="TensorScript estimates relative depth from a train photo and rotates the resulting 3D point cloud" width="100%" /></a>
     </td>
     <td width="50%" align="center">
-      <b><a href="#protein-folding-simplefold--esm2">Protein Folding &amp; Internals (SimpleFold-100M + ESM2-3B)</a></b><br/>
+      <b><a href="https://xnought.github.io/tensorscript2/fold.html">Protein Folding &amp; Internals (SimpleFold-100M + ESM2-3B)</a></b><br/>
       <sub>26–151 ms per fold · 0.3–0.8 Å Cα RMSD vs crystal structures</sub><br/><br/>
-      <a href="#protein-folding-simplefold--esm2"><img src="assets/fold-interface.gif" alt="Lysozyme folding in the WebGPU demo with live metrics, attention and distance maps" width="100%" /></a>
+      <a href="https://xnought.github.io/tensorscript2/fold.html"><img src="assets/fold-interface.gif" alt="Lysozyme folding in the WebGPU demo with live metrics, attention and distance maps" width="100%" /></a>
     </td>
   </tr>
 </table>
@@ -84,7 +85,7 @@ Measured on Apple Silicon (live Chromium WebGPU, hardware `timestamp-query`):
 
 ### Protein Folding (SimpleFold + ESM2)
 
-[`demo/fold.html`](demo/fold.html) folds a protein sequence into all-atom 3D coordinates entirely on the local GPU: [ESM2-3B](https://github.com/facebookresearch/esm) embeds the sequence, then [SimpleFold-100M](https://github.com/apple/ml-simplefold) (a flow-matching transformer with no MSA, pair representation, or triangle attention) integrates Gaussian noise into a structure. The page shows the noise → fold trajectory in 3D with **attention arcs** (the trunk's strongest long-range attention pairs drawn between the residues they connect: most are already the final contacts while the coordinates are still noise), residue–residue attention next to the Cα distance map, per-residue deviation from the experimental structure, and the compiled kernels.
+[The live Fold demo](https://xnought.github.io/tensorscript2/fold.html) folds a protein sequence into all-atom 3D coordinates entirely on the local GPU: [ESM2-3B](https://github.com/facebookresearch/esm) embeds the sequence, then [SimpleFold-100M](https://github.com/apple/ml-simplefold) (a flow-matching transformer with no MSA, pair representation, or triangle attention) integrates Gaussian noise into a structure. The page shows the noise → fold trajectory in 3D with **attention arcs** (the trunk's strongest long-range attention pairs drawn between the residues they connect: most are already the final contacts while the coordinates are still noise), residue–residue attention next to the Cα distance map, per-residue deviation from the experimental structure, and the compiled kernels.
 
 **Verified against the reference implementation** ([`tests/fold_reference.test.ts`](tests/fold_reference.test.ts)): every intermediate activation of a forward pass matches PyTorch to ~1e-5 relative RMS, a 200-step trajectory with identical noise lands 0.000 Å from PyTorch's, and the WebGPU ESM2-3B matches `fair-esm` hidden states.
 
