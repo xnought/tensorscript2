@@ -6,7 +6,39 @@ Run `pnpm dev` and open [depth.html](http://localhost:5173/depth.html) in a WebG
 
 **Inferno** maps near surfaces to yellow and far surfaces to dark purple. Grayscale uses white for near. The RGB preview, depth and cloud use the same centered crop. Drag the cloud to orbit it, scroll to zoom, and adjust relief to exaggerate depth. PLY exports colored points in relative units. The virtual camera uses an approximate field of view. Single-frame depth cannot recover occluded surfaces, so gaps appear when orbiting. This is unsuitable for physical distance measurements.
 
-## Measurements
+## TensorScript compiler options
+
+The [model](../src/depth/engine.ts) builds [Tensor expressions](../src/nn/vision.ts) for the DINOv2 encoder and DPT decoder. The [compiler](../src/compiler/program.ts) can substitute [specialized implementations](../src/compiler/vision.ts) for selected blocks. These include packed FP16 weights with FP32 accumulation, attention, convolutions and bilinear resizing. The learned position table is resampled once on the CPU. Camera input and rendering use separate shaders.
+
+| Quality mode, Apple M3 Max | Build ms | Median ms | p95 ms | Active MiB | Peak pool MiB | Dispatches |
+|---|---:|---:|---:|---:|---:|---:|
+| [Plain TensorScript](https://xnought.github.io/tensorscript2/depth.html?vanilla=1&camera=0) | 213 | 38.38 | 39.44 | 364.1 | 364.6 | 445 |
+| [Plain with autotuning](https://xnought.github.io/tensorscript2/depth.html?vanilla=1&beam=1&camera=0) | 3,187 | 23.77 | 24.57 | 364.1 | 620.0 | 445 |
+| [Default with specialized kernels](https://xnought.github.io/tensorscript2/depth.html?camera=0) | 417 | 21.71 | 22.18 | 113.7 | 114.2 | 273 |
+
+Each row is a separate Node/Dawn run at 448×252 on the same train image. Build includes loading the in-memory model and preparing kernels. Warm timings cover queue completion after six warmups over 30 unprofiled runs. Five separate timestamp runs rank GPU work. Peak covers active pool allocations including tuning and readback. All three outputs had relative L2 error below 0.014% against PyTorch. Timings and selected configurations vary by run and device.
+
+The default used 59 generic and 214 specialized dispatches. The optional BEAM setting benchmarks a finite set of compiler configurations at startup. The default skips that startup search. In Chromium, a 660-frame Quality camera replay averaged 29.99 completed frames/s, with 23.9 ms median, 30.6 ms p95 and 297 active model buffers throughout.
+
+## Optimization gate
+
+This example targets a 1.5× speedup in median inference time relative to plain TensorScript, with separate limits on p95 latency, active memory and numerical error. These numbers illustrate the [optimization skill](../.agents/skills/optimize-tensorscript/SKILL.md). Set the goal for the actual workload before measuring. For live FPS use the camera replay below.
+
+With the [fixtures](#reproduce) available, run from the repo root in a fresh shell without autotuning environment variables.
+
+```sh
+echo '{"metric":"p50Ms","direction":"lower","minSpeedup":1.5,"max":{"relativeL2":0.005,"activeMiB":128,"p95Ms":33.33}}' > .cache/goal.json
+node_modules/.bin/tsx benchmarks/depth.ts --mode quality --vanilla --report .cache/base.json &&
+IGNORE_BEAM_CACHE=1 BEAM=1 node_modules/.bin/tsx benchmarks/depth.ts --mode quality --vanilla --report .cache/tuned.json &&
+node_modules/.bin/tsx benchmarks/depth.ts --mode quality --report .cache/run.json --dump-dir .cache/wgsl &&
+node .agents/skills/optimize-tensorscript/scripts/gate.mjs .cache/goal.json .cache/base.json .cache/run.json
+```
+
+The example measured 1.77× for the default path. Substituting `.cache/tuned.json` as the candidate measured 1.61× and failed the memory limit. The benchmark verifies the entire output on warm and profiled runs and checks buffer counts before writing a report. The gate rejects different workload or environment IDs and missing measurements. See the [profiler glossary](../.agents/skills/profile-tensorscript/SKILL.md) for the JSON fields and shader lookup.
+
+## Earlier camera measurements
+
+The following measurements predate the TensorScript port.
 
 Apple M3 Max, Chromium 159 on Metal. Chromium's simulated camera replayed the train sequence at 1280×720 and 30 fps. Browser processing time starts at frame submission in JavaScript and ends after GPU completion including the previews, temporal filter and cloud. Capture and display latency are excluded. FPS counts completed predictions.
 
@@ -18,7 +50,7 @@ Apple M3 Max, Chromium 159 on Metal. Chromium's simulated camera replayed the tr
 
 The longer Balanced run included a period of higher latency. Treat the tail results as individual observations. The model retained 348 active buffers throughout each run. A separate local WebM replay at 336×196 averaged 29.4 fps across 160 frames. Actual webcams, browsers and power modes vary.
 
-### Optimization history
+### Earlier optimization history
 
 Warm Node/Dawn inference, 6 warmups and 30 measured iterations. Median completion time in milliseconds, excluding preprocessing and rendering.
 
@@ -30,7 +62,7 @@ Warm Node/Dawn inference, 6 warmups and 30 measured iterations. Median completio
 
 The two convolutions have 3,456 inputs per dot product but few output pixels. Materializing their small patch matrices enables the same split-K kernels as the transformer. The rest keep implicit convolution. Compare against PyTorch before changing packing, positional interpolation or precision. On the train fixture, final relative L2 errors were below 0.03% at all three sizes. These compare implementations, not physical depth accuracy.
 
-The first camera scheduler skipped any callback arriving while busy. At Quality this yielded about 20 fps despite a median below 25 ms. Remembering one pending frame and sampling the latest video texture immediately on completion restored about 30 fps without an accumulating queue. For higher-rate sources, profile the transformer's attention and projections first. For memory-constrained devices, investigate reuse of decoder temporaries across nonoverlapping lifetimes.
+The first camera scheduler skipped any callback arriving while busy. At Quality this yielded about 20 fps despite a median below 25 ms. Remembering one pending frame and sampling the latest video texture immediately on completion restored about 30 fps without an accumulating queue. For higher-rate sources, profile the transformer's attention and projections first. The TensorScript compiler now reuses buffers across nonoverlapping lifetimes.
 
 ## Reproduce
 

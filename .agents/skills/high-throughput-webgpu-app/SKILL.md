@@ -53,7 +53,9 @@ When output quality is off (blurry splats, high loss, incoherent text):
 
 ---
 
-## Loop 3: Real Hardware Profiling → 2× Optimization Loops (No Speculation)
+## Loop 3: Real hardware profiling
+
+Use the [optimization glossary](../optimize-tensorscript/SKILL.md) for TensorScript source, compiler tuning and acceptance criteria. Use the [profiler glossary](../profile-tensorscript/SKILL.md) for commands and interpreting measurements. The user's application benchmark defines success. Treat roofline numbers as estimates.
 
 > *"Use real profiling, no speculation. Manually analyze the kernels it generates too."*
 
@@ -65,7 +67,7 @@ When output quality is off (blurry splats, high loss, incoherent text):
    - Cut `workgroupBarrier()` count (fused multi-channel reductions, ping-pong scans, empty-chunk skips).
    - Eliminate host/sync overhead (single `GPUComputePassEncoder` per batch, 1 command encoder per step/token, GPU-side argmax reading back only 4 bytes, pooled `MAP_READ` and timestamp buffers).
 4. **Re-run tests + exact same hardware profiler** to verify exact before/after speedup and zero numerical/leak regressions.
-5. **Repeat** until hitting the roofline target.
+5. **Repeat** until reaching the application target, search budget or a measured plateau.
 6. **Measure before building infrastructure, and revert what does not win.** In the folding engine a GPU-side sampler looked like an obvious win but per-step host round-trips measured 0.3 ms (4%), so it was not built; smaller GEMM tiles measured slower and were reverted. The real bottlenecks were found by measurement: K-loop depth in under-occupied GEMMs (fixed by split-K), and shader recompiles on every input-size change (fixed by reading row counts from a buffer).
    A second pass on the same engine: storing GEMM weights in the order the kernel consumes them (one coalesced 16-byte load per thread per k, no shared-memory weight tile) was exact and 1.05–1.3× per step; native f16 loads measured no better, and f16 arithmetic was faster but 3–9% wrong, so both were dropped.
 7. **Check the algorithm, not only the kernels.** The largest fold speedup (500 → 8 sampler steps at equal accuracy) came from finding why the reference sampler was unstable at low step counts and testing one fix against ground-truth structures.

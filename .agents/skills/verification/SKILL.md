@@ -106,6 +106,10 @@ Notes from using these:
 - Build a roofline before optimizing: time every GEMM shape in isolation (repeated 16×, with distinct weight buffers so the weights are cold) against the kernel's peak on a large square product, and compare the sum with the unprofiled whole step. That separates "kernel is slow" from "shape is inefficient" from "overhead between kernels" (a dispatch costs ~3 µs).
 - When a GEMM is slow, check workgroup count and K depth before touching the tile: time that does not change with row count means the kernel is depth-bound, not throughput-bound.
 
+## Application profiling
+
+See the [profiler glossary](../profile-tensorscript/SKILL.md) for timestamp resolution, kernel families, buffer reuse and WGSL dumps. The [optimization glossary](../optimize-tensorscript/SKILL.md) covers tuning and benchmark gates.
+
 ## Depth benchmarks
 
 Use [the depth benchmark instructions](../../../benchmarks/depth.md) to generate local reference fixtures, check intermediate activations and measure warm Node inference and Chromium camera replay separately.

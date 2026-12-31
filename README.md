@@ -49,6 +49,10 @@
 
 TensorScript v2 is an experiment in how far [TensorScript v1](https://github.com/xnought/tensorscript) can be pushed in the AI agents era — drawing directly on [tinygrad](https://github.com/tinygrad/tinygrad) (`UOp` IR, lazy fusion, `DEBUG` telemetry) and [JAX](https://github.com/jax-ml/jax) (functional `grad`, `jit`). It compiles lazy tensor graphs into fused, `vec4<f32>`-vectorized WGSL compute shaders with reverse-mode autograd, hardware `timestamp-query` profiling, and a zero-dependency streaming GGUF `Q4_0` MoE runtime — running identically in **Chrome/Safari WebGPU** and **Node.js (Dawn)**.
 
+### Compiler optimization
+
+The [depth model](src/depth/engine.ts) runs as plain TensorScript or with [specialized compiler paths](src/compiler/vision.ts). The [optimization glossary](.agents/skills/optimize-tensorscript/SKILL.md) covers autotuning and benchmark targets. The [profiler glossary](.agents/skills/profile-tensorscript/SKILL.md) links measured GPU time to generated WGSL and buffer reuse.
+
 ### References & Credits
 
 - **Compiler & Autograd**: [TensorScript v1](https://github.com/xnought/tensorscript) · [tinygrad](https://github.com/tinygrad/tinygrad) · [JAX](https://github.com/jax-ml/jax)
