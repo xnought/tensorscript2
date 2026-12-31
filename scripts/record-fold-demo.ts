@@ -54,7 +54,7 @@ async function main(): Promise<void> {
   });
   try {
     // Match the aspect ratio of the adjacent diffusion demo in the README.
-    const page = await browser.newPage({ viewport: { width: 560, height: 380 }, deviceScaleFactor: 2 });
+    const page = await browser.newPage({ viewport: { width: 1180, height: 800 }, deviceScaleFactor: 1 });
     page.on("pageerror", (err) => console.error(err));
     page.on("console", (msg) => { if (msg.type() === "error") console.error(msg.text()); });
     await page.clock.install();
@@ -70,15 +70,11 @@ async function main(): Promise<void> {
     }, undefined, { timeout: 120000 });
 
     console.log("Trajectory ready");
-    // Keep only the 3D stage. Disable overlays and let the trajectory drive the motion.
+    // Keep the full demo visible throughout the replay, with no focused controls.
     await page.evaluate(() => {
-      for (const id of ["opt-arcs", "opt-ref", "opt-spin"]) document.getElementById(id)!.click();
-      document.body.append(document.getElementById("canvas-stage")!);
+      document.getElementById("steps-select")!.blur();
+      window.scrollTo(0, 0);
     });
-    await page.addStyleTag({ content: `
-      #canvas-stage { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 9999; border: none; }
-      .canvas-hud { display: none; }
-    ` });
     // Advance the camera easing on a fixed clock, independent of screenshot speed.
     await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 500));
     const intervals = 65;
