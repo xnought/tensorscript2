@@ -1,5 +1,5 @@
 /**
- * Record `assets/fold-demo.gif` from the live fold demo in real Chromium (macOS: frames are
+ * Record `assets/fold-interface.gif` from the live fold demo in real Chromium (macOS: frames are
  * assembled with ImageIO through a tiny Swift script, so no ffmpeg is needed).
  *
  *   pnpm tsx scripts/record-fold-demo.ts
@@ -13,7 +13,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const OUT_GIF = resolve(ROOT, "assets/fold-demo.gif");
+const OUT_GIF = resolve(ROOT, "assets/fold-interface.gif");
 const TMP_DIR = mkdtempSync(join(tmpdir(), "tsv2-fold-gif-"));
 mkdirSync(`${TMP_DIR}/frames`, { recursive: true });
 

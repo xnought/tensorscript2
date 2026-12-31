@@ -38,7 +38,7 @@
     <td width="50%" align="center">
       <b><a href="#protein-folding-simplefold--esm2">Protein Folding &amp; Internals (SimpleFold-100M + ESM2-3B)</a></b><br/>
       <sub>26–151 ms per fold · 0.3–0.8 Å Cα RMSD vs crystal structures</sub><br/><br/>
-      <a href="#protein-folding-simplefold--esm2"><img src="assets/fold-demo.gif" alt="Lysozyme folding from noise to a predicted structure in WebGPU" width="100%" /></a>
+      <a href="#protein-folding-simplefold--esm2"><img src="assets/fold-interface.gif" alt="Lysozyme folding in the WebGPU demo with live metrics, attention and distance maps" width="100%" /></a>
     </td>
   </tr>
 </table>
