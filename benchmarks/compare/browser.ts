@@ -1,9 +1,7 @@
 import * as tf from "@tensorflow/tfjs-core";
 import { WebGPUBackend } from "@tensorflow/tfjs-backend-webgpu";
 import { initWebGPU, type RuntimeContext } from "../../src/runtime/device.js";
-import { clearAutotuneCache } from "../../src/compiler/autotune.js";
-import { VisionProgram } from "../../src/nn/vision.js";
-import type { Tensor } from "../../src/tensor.js";
+import { compileAgentProgram, settings } from "./agent.js";
 import { cases, fixture, forward, reference, type Case, type Ops } from "./workloads.js";
 
 type Inputs = ReturnType<typeof fixture>;
@@ -49,87 +47,8 @@ function tensorflow(backend: WebGPUBackend, name: Case, data: Inputs): Runner {
   };
 }
 
-interface Legacy {
-  gpuBuffer: GPUBuffer;
-  mul(b: Legacy): Legacy;
-  add(b: Legacy): Legacy;
-  sub(b: Legacy): Legacy;
-  relu(): Legacy;
-  matmul(b: Legacy): Legacy;
-  sum(): Legacy;
-  softmax(): Legacy;
-  free(): void;
-}
-interface LegacyClass {
-  setDevice(device: GPUDevice): void;
-  tensor(x: Float32Array, s: number[]): Legacy;
-}
-function legacy(ctx: RuntimeContext, V1: LegacyClass, name: Case, data: Inputs): Runner {
-  const args = data.map((x) => V1.tensor(x.data, x.shape));
-  const live: Legacy[] = [];
-  function temp(x: Legacy) {
-    live.push(x);
-    return x;
-  }
-  const unused = (): never => {
-    throw Error("No legacy implementation");
-  };
-  const ops: Ops<Legacy> = {
-    chain: (x, a, b, c) => temp(temp(temp(x.mul(a)).add(b)).sub(c)).relu(),
-    mm: (x, w, relu) => (relu ? temp(temp(x.matmul(w)).relu()) : x.matmul(w)),
-    sum: (x) => x.sum(),
-    softmax: (x) => x.softmax(),
-    add: unused,
-    norm: unused,
-    attention: unused,
-  };
-  let out: Legacy;
-  return {
-    submit() {
-      out = forward(name, ops, args);
-      for (const t of live) if (t !== out) t.free();
-      live.length = 0;
-    },
-    async read() {
-      const buf = out.gpuBuffer;
-      const copy = ctx.device.createBuffer({
-        size: buf.size,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-      try {
-        const enc = ctx.device.createCommandEncoder();
-        enc.copyBufferToBuffer(buf, 0, copy, 0, buf.size);
-        ctx.device.queue.submit([enc.finish()]);
-        await copy.mapAsync(GPUMapMode.READ);
-        return new Float32Array(copy.getMappedRange().slice(0));
-      } finally {
-        copy.destroy();
-      }
-    },
-    release: () => out.free(),
-    dispose: () => args.forEach((t) => t.free()),
-  };
-}
-
-async function tensorscript(ctx: RuntimeContext, name: Case, data: Inputs, variant: string): Promise<Runner> {
-  // The specialized program inherits the same BEAM choices on common kernels.
-  if (variant !== "agent") clearAutotuneCache();
-  const p = new VisionProgram(ctx);
-  const args = data.map((x) => p.input(x.shape));
-  const ops: Ops<Tensor> = {
-    chain: (x, a, b, c) => x.mul(a).add(b).sub(c).relu(),
-    mm: (x, w, relu) => (relu ? x.matmul(w).relu() : x.matmul(w)),
-    add: (x, y) => x.add(y),
-    sum: (x) => x.sum(-1, true),
-    softmax: (x) => x.softmax(),
-    norm: (x, w, b) => p.norm(x, w, b, 1e-5),
-    attention: (q, k, v) => p.attention(q, k, v, 8),
-  };
-  const out = p.block(forward(name, ops, args));
-  const compiled = await p.compile(args, [out], {
-    vanilla: variant === "default" || variant === "beam",
-    autotune: variant === "beam" || variant === "agent",
-  });
+async function tensorscript(ctx: RuntimeContext, name: Case, data: Inputs): Promise<Runner> {
+  const { args, out, compiled } = await compileAgentProgram(ctx, name);
   args.forEach((t, i) => ctx.bufferPool.upload(compiled.bindings.get(t)!, data[i]!.data));
   return {
     dispatches: compiled.steps.length,
@@ -184,9 +103,6 @@ export async function run() {
   const { device } = ctx;
   const errors: string[] = [];
   device.onuncapturederror = (e) => errors.push(e.error.message);
-  const path = "/v1.js";
-  const V1: LegacyClass = (await import(/* @vite-ignore */ path)).Tensor;
-  V1.setDevice(device);
   tf.env().set("WEBGPU_CPU_FORWARD", false);
   tf.removeBackend("webgpu");
   const backend = new WebGPUBackend(device, device.adapterInfo);
@@ -210,19 +126,10 @@ export async function run() {
   for (const name of cases) {
     const inputs = fixture(name);
     const expected = reference(name, inputs);
-    const blocks = ["residualNorm", "attention", "ffn", "encoder"].includes(name);
-    const labels = blocks
-      ? ["tfjs", "default", "beam", "agent", "specialized"]
-      : ["tfjs", "v1", "default", "beam", "agent"];
     const runners = [];
-    for (const label of labels) {
+    for (const label of ["tfjs", "agent"] as const) {
       const start = performance.now();
-      const runner =
-        label === "tfjs"
-          ? tensorflow(backend, name, inputs)
-          : label === "v1"
-            ? legacy(ctx, V1, name, inputs)
-            : await tensorscript(ctx, name, inputs, label);
+      const runner = label === "tfjs" ? tensorflow(backend, name, inputs) : await tensorscript(ctx, name, inputs);
       await runner.submit();
       await device.queue.onSubmittedWorkDone();
       const firstMs = performance.now() - start;
@@ -230,14 +137,10 @@ export async function run() {
       runner.release();
       runners.push({ label, runner, firstMs, error, times: [] as number[] });
     }
-    // Balance positions and preceding runners with a Williams design.
-    // For odd sizes, include the reverse of each rotation too.
-    const order = [0, 1, 4, 2, 3];
-    const reversed = [...order].reverse();
+    // Alternate first position within each pair of rounds.
+    const reversed = [...runners].reverse();
     for (let i = -warmups; i < rounds; i++) {
-      const row = i % 10 >= 5 ? reversed : order;
-      for (const offset of row) {
-        const { runner, times } = runners[(i + warmups + offset) % runners.length]!;
+      for (const { runner, times } of i % 2 === 0 ? runners : reversed) {
         const start = performance.now();
         await runner.submit();
         await device.queue.onSubmittedWorkDone();
@@ -273,5 +176,5 @@ export async function run() {
   if (error) throw Error(error.message);
   tf.removeBackend("webgpu");
   ctx.destroy();
-  return { info, warmups, rounds, results };
+  return { info, settings, warmups, rounds, results };
 }

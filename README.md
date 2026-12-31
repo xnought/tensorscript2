@@ -123,33 +123,33 @@ Both models load on boot, so every sequence (presets included) is embedded and f
 
 ### WebGPU benchmarks
 
-Median warm latency in **milliseconds** on an Apple M3 Max, Chromium 159. Lower is faster. Each implementation used the same GPU device and FP32 inputs, with 120 timed runs per cell and full output checks against a float64 reference.
+**TensorFlow.js vs. the best TensorScript v2 program found for each workload.** An LLM optimized the programs offline, testing BEAM autotuning on the target GPU. We then ran a fresh comparison with one fixed TensorScript configuration per row.
+
+Median warm latency in **milliseconds** on an Apple M3 Max, Chromium 159. Lower is faster. Speedup is TF.js time divided by TensorScript time.
 
 #### Operations and MLP
 
-| Workload | v1 | TF.js | v2 plain | v2 BEAM | v2 BEAM + LLM | TF.js / (BEAM + LLM) |
-|---|---:|---:|---:|---:|---:|---:|
-| Elementwise chain · 1M, 4 ops | 0.865 | 0.518 | **0.360** | **0.360** | 0.370 | 1.40× |
-| Matmul · 512² | 0.950 | 0.410 | **0.370** | 0.380 | 0.380 | 1.08× |
-| Matmul · 1024² | 4.305 | 1.088 | 0.960 | **0.945** | 0.950 | 1.14× |
-| Row sum · 1024×1024 | 0.420 | 0.295 | **0.265** | 0.270 | 0.273 | 1.08× |
-| Softmax · 1024×512 | 0.748 | 0.305 | **0.275** | **0.275** | 0.280 | 1.09× |
-| ReLU MLP · 256×512→512→256 | 1.018 | **0.485** | 0.520 | **0.485** | 0.500 | 0.97× |
+| Workload | TF.js | Best TensorScript v2 | Speedup |
+|---|---:|---:|---:|
+| Elementwise chain · 1M, 4 ops | 0.465 | **0.365** | 1.27× |
+| Matmul · 512² | 0.400 | **0.365** | 1.10× |
+| Matmul · 1024² | 1.065 | **0.940** | 1.13× |
+| Row sum · 1024×1024 | 0.295 | **0.278** | 1.06× |
+| Softmax · 1024×512 | 0.295 | **0.280** | 1.05× |
+| ReLU MLP · 256×512→512→256 | 0.405 | **0.395** | 1.03× |
 
 #### Transformer blocks
 
-| Workload | TF.js | v2 plain | v2 BEAM | v2 LLM | v2 BEAM + LLM | TF.js / (BEAM + LLM) |
-|---|---:|---:|---:|---:|---:|---:|
-| Residual + LayerNorm · 1024×512 | 0.535 | 0.323 | **0.315** | 0.320 | 0.320 | 1.67× |
-| Attention · 8 heads × 256 tokens × 64 | 0.543 | 0.455 | 0.400 | **0.365** | **0.365** | 1.49× |
-| Pre-norm FFN + residual · 512→2048→512 | 0.955 | 0.785 | 0.825 | **0.780** | 0.820 | 1.16× |
-| Full encoder block · 256 tokens, width 512 | 1.293 | 1.420 | 1.265 | 1.335 | **1.230** | 1.05× |
+| Workload | TF.js | Best TensorScript v2 | Speedup |
+|---|---:|---:|---:|
+| Residual + LayerNorm · 1024×512 | 0.525 | **0.305** | 1.72× |
+| Attention · 8 heads × 256 tokens × 64 | 0.510 | **0.350** | 1.46× |
+| Pre-norm FFN + residual · 512→2048→512 | 0.950 | **0.780** | 1.22× |
+| Full encoder block · 256 tokens, width 512 | 1.260 | **1.203** | 1.05× |
 
-**Plain** uses default compiler settings on Tensor expressions. **BEAM** searches kernel configurations on the GPU. **LLM** is the default `VisionProgram` path. It enables offline, agent-optimized LayerNorm and attention kernels. No LLM runs during inference.
+Both sides used identical FP32 inputs on the same WebGPU device, with 120 samples per cell and full output checks against a float64 reference. TF.js 4.22 runs eagerly and v2 replays a compiled program. Timings include submission through GPU completion and exclude setup, tuning and readback.
 
-**BEAM + LLM** is timed separately in every row. The first six workloads use the same kernels as BEAM alone, so small timing differences there reflect measurement variation.
-
-TensorFlow.js 4.22 runs eagerly on WebGPU. TensorScript v2 replays a compiled program. Timings cover submission through GPU completion and exclude setup, tuning and readback. [Method and reproduction](benchmarks/compare/README.md) · [Raw samples and GPU profiles](benchmarks/compare/m3-max.json)
+[Method and reproduction](benchmarks/compare/README.md) · [Agent settings](benchmarks/compare/agent.ts) · [Raw samples and GPU profiles](benchmarks/compare/m3-max.json)
 
 ---
 

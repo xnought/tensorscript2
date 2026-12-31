@@ -9,7 +9,9 @@ description: Optimize a TensorScript application against a user-defined benchmar
 
 **Agent optimization** — An offline compiler pass. Use the [profiler glossary](../profile-tensorscript/SKILL.md) to identify an expensive shape or transfer. A prior suggests a change. A search tests bounded alternatives. Keep one hypothesis per comparison and deduplicate equivalent WGSL and grids. Record the hypothesis, changed code, output error, build cost, memory, application delta and decision. Reprofile each retained win. Stop at the target, budget or a measured plateau.
 
-**Autotuning** — `BEAM=1` or `AUTOTUNE=1` searches the finite configs in `src/compiler/autotune.ts`. GEMM tiles use `wgX/wgY`, `tm/tn`, `bk` and shared padding. Reductions vary workgroup size. Eligible pointwise kernels also try vec4. Larger BEAM values do not widen this search. Use a fresh process with `IGNORE_BEAM_CACHE=1` when changing hardware or candidates. Time startup separately.
+**Autotuning** — Try BEAM on the target GPU against the untuned baseline, including after changing fusion or specialized kernels. Keep it where it improves the full workload. Record the GPU and chosen settings, then freeze the program and measure it again on fresh runs for reporting.
+
+**BEAM** — `BEAM=1` or `AUTOTUNE=1` searches the finite configs in `src/compiler/autotune.ts`. GEMM tiles use `wgX/wgY`, `tm/tn`, `bk` and shared padding. Reductions vary workgroup size. Eligible pointwise kernels also try vec4. Larger BEAM values do not widen this search. Use a fresh process with `IGNORE_BEAM_CACHE=1` when changing hardware or candidates. Time startup separately.
 
 **Correctness** — Compare full outputs to an independent oracle, then intermediate taps at the first divergence. Include odd tails, interior tiles, nonuniform prime-period data and replay with changed inputs. The autotuner checks at most 4,096 prefix values. A skipped fixture or a successful tune cannot establish parity. See [verification](../verification/SKILL.md).
 
