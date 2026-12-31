@@ -2,6 +2,8 @@
 
 Run `pnpm dev` and open [depth.html](http://localhost:5173/depth.html) in a WebGPU browser. The demo downloads [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf) (Apache 2.0, 99.2 MB) and requests camera access automatically on localhost or HTTPS. If access is denied or unavailable, the sample remains visible. Use **Start Camera** to retry, or open an image or video. Add `?camera=0` to skip the automatic request. The app processes frames locally. Freeze pauses predictions while the camera stays on. Stop Camera releases the track and returns to the sample.
 
+**How the model works.** The [Depth Anything V2 Small checkpoint](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf/blob/main/config.json) contains a DINOv2 ViT-S/14 encoder and a DPT decoder. The encoder turns 14×14 pixel patches into features. The decoder combines features from blocks 3, 6, 9 and 12 at multiple scales to predict relative inverse depth for each pixel. Both run locally from the same checkpoint.
+
 **Inferno** maps near surfaces to yellow and far surfaces to dark purple. Grayscale uses white for near. The RGB preview, depth and cloud use the same centered crop. Drag the cloud to orbit it, scroll to zoom, and adjust relief to exaggerate depth. PLY exports colored points in relative units. The virtual camera uses an approximate field of view. Single-frame depth cannot recover occluded surfaces, so gaps appear when orbiting. This is unsuitable for physical distance measurements.
 
 ## Measurements
