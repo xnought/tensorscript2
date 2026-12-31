@@ -56,6 +56,7 @@ The [depth model](src/depth/engine.ts) runs as plain TensorScript or with [speci
 ### References & Credits
 
 - **Compiler & Autograd**: [TensorScript v1](https://github.com/xnought/tensorscript) · [tinygrad](https://github.com/tinygrad/tinygrad) · [JAX](https://github.com/jax-ml/jax)
+- **Kernel optimization** — [tinygrad’s slopkernels](https://github.com/tinygrad/tinygrad/tree/6f861b6c84e4efbda7c87d00dd20330bb847c1a5/slopkernels) inspired our approach to keeping a runnable tensor reference alongside optimized kernels and testing both on challenging inputs.
 - **3D Gaussian Splatting**: [3D Gaussian Splatting (Kerbl et al., 2023)](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) · [Tanks and Temples (`train` dataset)](https://www.tanksandtemples.org/)
 - **MoE Models & Quantization**: [IBM Granite-3.1-1B-A400M-Instruct](https://huggingface.co/ibm-granite/granite-3.1-1b-a400m-instruct) ([bartowski GGUF](https://huggingface.co/bartowski/granite-3.1-1b-a400m-instruct-GGUF)) · [AllenAI OLMoE-1B-7B-0125-Instruct](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct-GGUF) · [GGUF / llama.cpp](https://github.com/ggml-org/llama.cpp)
 - **Live Diffusion**: [Stability AI SD-Turbo](https://huggingface.co/stabilityai/sd-turbo) · [TAESD (madebyollin)](https://huggingface.co/madebyollin/taesd)
