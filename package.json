@@ -18,9 +18,12 @@
     "test:watch": "vitest",
     "bench": "tsx benchmarks/cli.ts",
     "dev": "vite",
-    "verify:browser": "tsx scripts/browser-verify.ts"
+    "verify:browser": "tsx scripts/browser-verify.ts",
+    "bench:compare": "tsx benchmarks/compare/run.ts"
   },
   "devDependencies": {
+    "@tensorflow/tfjs-backend-webgpu": "4.22.0",
+    "@tensorflow/tfjs-core": "4.22.0",
     "@types/node": "^22.0.0",
     "@webgpu/types": "^0.1.60",
     "playwright": "^1.65.1",

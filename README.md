@@ -5,7 +5,7 @@
 <h1 align="center">TensorScript v2</h1>
 
 <p align="center">
-  A lazy, fusing WebGPU tensor compiler, autograd engine, quantized MoE runtime, real-time depth estimator, and all-atom protein folding engine in pure TypeScript — zero ML framework dependencies.<br/>
+  A lazy, fusing WebGPU tensor compiler, autograd engine, quantized MoE runtime, real-time depth estimator, and all-atom protein folding engine in pure TypeScript — zero runtime ML framework dependencies.<br/>
   <b><a href="https://xnought.github.io/tensorscript2/">3D Gaussian Splatting</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b> ·
@@ -121,18 +121,33 @@ Both models load on boot, so every sequence (presets included) is embedded and f
 
 ---
 
-### TensorScript v1 vs v2
+### WebGPU benchmarks
 
-Head-to-head median GPU completion time on the exact same `GPUDevice` ([TensorScript v1](https://github.com/xnought/tensorscript) vs v2):
+Median warm latency in **milliseconds** on an Apple M3 Max, Chromium 159. Lower is faster. Each implementation used the same GPU device and FP32 inputs, with 120 timed runs per cell and full output checks against a float64 reference.
 
-| Operation | TensorScript v1 | TensorScript v2 | Speedup |
-|---|---:|---:|---:|
-| **Elementwise Chain** (`1M`, 4 fused ops) | 0.94 ms | **0.44 ms** | **2.1×** |
-| **Matmul** (`512 × 512`) | 2.77 ms | **0.77 ms** | **3.6×** |
-| **Matmul** (`1024 × 1024`) | 6.63 ms | **1.09 ms** | **6.1×** |
-| **Row Sum Reduction** (`1024 × 1024`) | 0.30 ms | **0.17 ms** | **1.8×** |
-| **Softmax** (`1024 × 512`) | 0.86 ms | **0.16 ms** | **5.5×** |
-| **2-Layer MLP Forward** (`256×512→512→256`) | 0.93 ms | **0.38 ms** | **2.4×** |
+#### Operations and MLP
+
+| Workload | v1 | TF.js | v2 plain | v2 BEAM | TF.js / BEAM |
+|---|---:|---:|---:|---:|---:|
+| Elementwise chain · 1M, 4 ops | 0.855 | 0.520 | **0.370** | 0.375 | 1.39× |
+| Matmul · 512² | 0.955 | 0.405 | **0.365** | 0.380 | 1.07× |
+| Matmul · 1024² | 3.493 | 1.080 | **0.945** | 0.950 | 1.14× |
+| Row sum · 1024×1024 | 0.405 | 0.290 | **0.265** | **0.265** | 1.09× |
+| Softmax · 1024×512 | 0.718 | 0.300 | **0.275** | **0.275** | 1.09× |
+| ReLU MLP · 256×512→512→256 | 0.800 | 0.410 | 0.415 | **0.400** | 1.03× |
+
+#### Transformer blocks
+
+| Workload | TF.js | v2 plain | v2 BEAM | v2 LLM | v2 BEAM + LLM | TF.js / (BEAM + LLM) |
+|---|---:|---:|---:|---:|---:|---:|
+| Residual + LayerNorm · 1024×512 | 0.530 | 0.325 | **0.313** | 0.320 | 0.315 | 1.68× |
+| Attention · 8 heads × 256 tokens × 64 | 0.520 | 0.435 | 0.380 | **0.345** | **0.345** | 1.51× |
+| Pre-norm FFN + residual · 512→2048→512 | 0.965 | 0.780 | **0.768** | 0.770 | 0.770 | 1.25× |
+| Full encoder block · 256 tokens, width 512 | 1.293 | 1.410 | 1.265 | 1.320 | **1.225** | 1.06× |
+
+**Plain** uses default compiler settings on Tensor expressions. **BEAM** searches kernel configurations on the GPU. **LLM** is the default `VisionProgram` path. It uses offline, agent-optimized LayerNorm and attention kernels from the same TensorScript graph. No LLM runs during inference.
+
+TensorFlow.js 4.22 runs eagerly on WebGPU. TensorScript v2 replays a compiled program. Timings cover submission through GPU completion and exclude setup, tuning and readback. [Method and reproduction](benchmarks/compare/README.md) · [Raw samples and GPU profiles](benchmarks/compare/m3-max.json)
 
 ---
 
