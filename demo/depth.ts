@@ -234,6 +234,7 @@ async function boot() {
   let cameraRequest = 0;
   const updateControls = () => {
     mode.disabled = changing || frozen;
+    file.disabled = changing;
     for (const id of ["sample", "open", "camera", "save"]) button(id).disabled = changing;
 
     button("freeze").disabled = changing || source !== video;

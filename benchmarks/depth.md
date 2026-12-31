@@ -59,6 +59,6 @@ pnpm tsx scripts/browser-verify.ts --page 'depth.html?local=1&camera=0' --viewpo
 
 ffmpeg -framerate 30 -i demo/public/datasets/train/img_%02d.jpg -c:v libvpx-vp9 -crf 22 -b:v 0 -y .cache/train.webm
 pnpm tsx scripts/browser-verify.ts --page 'depth.html?local=1&camera=0' --viewport 1280x960 \
-  --upload '#file=.cache/train.webm' --wait-metrics '"source":"video"' \
+  --select '#mode=balanced' --upload '#file:enabled=.cache/train.webm' --wait-metrics '"source":"video"' \
   --wait-ms 750 --measure-frames 160 --timeout 60000
 ```
