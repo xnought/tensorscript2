@@ -25,12 +25,20 @@ export const DEFAULT_MATMUL_CONFIG: MatmulConfig = {
   padSmem: true,
 };
 
+// For short, deep projections, use smaller output tiles to expose more
+// independent workgroups. Keep the wide register tile for large products.
+const small: MatmulConfig = { wgX: 8, wgY: 8, tm: 2, tn: 4, bk: 8, padSmem: true };
+const medium: MatmulConfig = { wgX: 16, wgY: 8, tm: 4, tn: 4, bk: 16, padSmem: true };
+const wide: MatmulConfig = { wgX: 16, wgY: 8, tm: 8, tn: 4, bk: 8, padSmem: false };
+
 export const MATMUL_CANDIDATE_CONFIGS: readonly MatmulConfig[] = [
   DEFAULT_MATMUL_CONFIG, // 64x128x16, 128t, 8x8 vec4 register tile (2.98 TF/s on M6!)
   { wgX: 8, wgY: 16, tm: 8, tn: 8, bk: 16, padSmem: true }, // 128x64x16, 128t, 8x8 vec4 register tile
   { wgX: 16, wgY: 16, tm: 4, tn: 4, bk: 16, padSmem: true }, // 64x64x16, 256t, 4x4 vec4 register tile
   { wgX: 16, wgY: 16, tm: 8, tn: 8, bk: 8, padSmem: true }, // 128x128x8, 256t, 8x8 vec4 register tile
-  { wgX: 16, wgY: 8, tm: 4, tn: 4, bk: 16, padSmem: true }, // 32x64x16, 128t (fast on 512x512!)
+  medium,
+  small,
+  wide,
   { wgX: 8, wgY: 8, tm: 8, tn: 8, bk: 16, padSmem: true }, // 64x64x16, 64t
   { wgX: 16, wgY: 16, tm: 4, tn: 4, bk: 8, padSmem: true }, // 64x64x8, 256t
   { wgX: 8, wgY: 8, tm: 4, tn: 4, bk: 16, padSmem: true }, // 32x32x16, 64t
@@ -235,11 +243,17 @@ export function compileMatmulKernel(
   const batchB = srcB.shape.slice(0, -2);
   const B = numel(outBatchShape);
 
-  // Shape-aware default tile: avoid wasting 50% of threads on BN=128 when N <= 64!
-  const activeCfg: MatmulConfig =
-    cfg === DEFAULT_MATMUL_CONFIG && N <= 64
-      ? { wgX: 8, wgY: 8, tm: 8, tn: 8, bk: 16, padSmem: true }
-      : cfg;
+  let activeCfg = cfg;
+  if (cfg === DEFAULT_MATMUL_CONFIG) {
+    if (N <= 64) {
+      activeCfg = { wgX: 8, wgY: 8, tm: 8, tn: 8, bk: 16, padSmem: true };
+    } else if (B === 1 && !transA && !transB && M % 32 === 0 && N % 64 === 0 && K >= 256 && K % 16 === 0) {
+      const tiles = M * N / (64 * 128);
+      if (tiles <= 8 || (tiles <= 16 && K >= 1024)) activeCfg = small;
+      else if (tiles <= 32) activeCfg = medium;
+      else if (tiles <= 64 && N >= 2 * M) activeCfg = wide;
+    }
+  }
   const { wgX, wgY, tm: TM, tn: TN, bk: BK, padSmem } = activeCfg;
   const BM = wgY * TM;
   const BN = wgX * TN;

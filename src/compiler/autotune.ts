@@ -137,7 +137,9 @@ function kernelHasOp(plan: KernelPlan, target: Op | Set<Op>): boolean {
  */
 export function generateCandidateConfigs(plan: KernelPlan): KernelConfig[] {
   if (kernelHasOp(plan, Op.MATMUL)) {
-    return MATMUL_CANDIDATE_CONFIGS.map((matmul) => ({ matmul }));
+    // An empty config preserves shape-aware selection across disk-cache
+    // serialization. Explicit configurations request a particular tile.
+    return [{}, ...MATMUL_CANDIDATE_CONFIGS.slice(1).map((matmul) => ({ matmul }))];
   }
 
   if (kernelHasOp(plan, REDUCE_OPS)) {
@@ -214,15 +216,18 @@ export async function autotuneKernel(
     };
   }
 
+  const compile = (config: KernelConfig) =>
+    compileKernelToWGSL(plan, { ...config, hasSubgroups: ctx.hasSubgroups });
+
   // 2. Cached tuned config (memory or disk)
   const cached = tunedCache.get(cacheKey);
   if (cached) {
-    return compileKernelToWGSL(plan, cached);
+    return compile(cached);
   }
 
   const candidates = generateCandidateConfigs(plan);
   if (candidates.length <= 1) {
-    const compiled = compileKernelToWGSL(plan);
+    const compiled = compile({});
     tunedCache.set(cacheKey, {});
     return compiled;
   }
@@ -268,7 +273,7 @@ export async function autotuneKernel(
 
   // Evaluate default (candidate 0) as ground-truth reference & calibrate batchReps
   const defaultCfg = candidates[0]!;
-  const defaultCompiled = compileKernelToWGSL(plan, defaultCfg);
+  const defaultCompiled = compile(defaultCfg);
   const refBuf = ctx.bufferPool.acquireStorage(outBytes);
   const candBuf = ctx.bufferPool.acquireStorage(outBytes);
 
@@ -294,7 +299,7 @@ export async function autotuneKernel(
 
     for (let i = 1; i < candidates.length; i++) {
       const cfg = candidates[i]!;
-      const compiled = compileKernelToWGSL(plan, cfg);
+      const compiled = compile(cfg);
       if (seenWgsl.has(compiled.wgsl)) continue;
       seenWgsl.add(compiled.wgsl);
 

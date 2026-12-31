@@ -11,6 +11,7 @@ import {
   type RuntimeContext,
   Tensor,
 } from "../src/index.js";
+import { generateCandidateConfigs } from "../src/compiler/autotune.js";
 import { MATMUL_CANDIDATE_CONFIGS } from "../src/compiler/matmul.js";
 
 function expectAllClose(actual: Float32Array, expected: Float32Array, tol = 1e-3) {
@@ -66,6 +67,21 @@ describe("Hardware Autotuner (BEAM) & WGSL Override Verification", () => {
     a.dispose();
     b.dispose();
     expect(ctx.bufferPool.getStats().activeBuffers).toBe(0);
+  });
+
+  it("preserves shape-aware projection tiles across BEAM cache serialization", () => {
+    const a = Tensor.rand([256, 512], 1, ctx);
+    const b = Tensor.rand([512, 256], 2, ctx);
+    try {
+      const plan = a.matmul(b).compile().kernels[0]!;
+      const baseline = compileKernelToWGSL(plan);
+      expect(baseline.workgroups).toEqual([8, 16, 1]);
+      const cached = JSON.parse(JSON.stringify(generateCandidateConfigs(plan)[0]));
+      expect(compileKernelToWGSL(plan, cached).wgsl).toBe(baseline.wgsl);
+    } finally {
+      a.dispose();
+      b.dispose();
+    }
   });
 
   it("verifies EVERY Matmul candidate tile config on non-multiple-of-64 shapes", async () => {
