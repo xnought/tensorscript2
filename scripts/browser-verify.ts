@@ -12,6 +12,8 @@ interface CliOpts {
   fakeCamera?: boolean;
   cameraFile?: string;
   measureFrames?: number;
+  checkWgsl?: boolean;
+  checkPlayback?: boolean;
   upload?: { selector: string; path: string };
   timeoutMs: number;
   clicks: string[];
@@ -55,6 +57,8 @@ function parseArgs(argv: string[]): CliOpts {
       opts.measureFrames = Number(argv[++i]!);
       if (!Number.isInteger(opts.measureFrames) || opts.measureFrames < 2) throw Error("Expected at least 2 frames");
     }
+    else if (a === "--check-wgsl") opts.checkWgsl = true;
+    else if (a === "--check-playback") opts.checkPlayback = true;
     else if (a === "--fake-camera") opts.fakeCamera = true;
     else if (a === "--upload" && argv[i + 1]) {
       const raw = argv[++i]!;
@@ -186,6 +190,66 @@ async function main() {
       await page.waitForTimeout(opts.waitMs);
     }
 
+    if (opts.checkWgsl) {
+      const tab = page.locator('[data-ktab="wgsl"], #vtab-wgsl');
+      if (await tab.count()) await tab.click();
+      if (await page.locator("details #wgsl").count()) {
+        await page.locator("details:has(#wgsl)").evaluate((el) => (el as HTMLDetailsElement).open = true);
+      }
+      const code = page.locator("#wgsl, #wgsl-code, #wgsl-view");
+      await code.waitFor({ state: "visible", timeout: opts.timeoutMs });
+      const readShader = () => code.evaluate((el) => {
+        const colors = new Set([...el.querySelectorAll("span")].map((s) => getComputedStyle(s).color));
+        const src = el.textContent ?? "";
+        if (!src.includes("@compute") || colors.size < 4) throw Error("Missing highlighted WGSL");
+        return src;
+      });
+      const first = await readShader();
+      const alternate = page.locator("#kernel-tabs button:not(.active), #wgsl-list button:not(.active)").first();
+      if (await alternate.count()) await alternate.click();
+      else if (await page.locator("#kernel").count()) await page.selectOption("#kernel", { index: 1 });
+      else await page.selectOption("#workload", { index: 1 });
+      if (first === await readShader()) throw Error("Shader selection did not change the source");
+      console.log("Verified highlighted WGSL and kernel switching.");
+    }
+
+    if (opts.checkPlayback) {
+      // Reproduce the previous rewind, which happened on the first timer tick
+      // after a quick fold. Observe past that tick even when the slider is at max.
+      await page.waitForFunction(() => document.getElementById("btn-play")!.textContent!.includes("PLAY"));
+      for (const action of ["btn-fold", "btn-play"]) {
+        const before = JSON.parse((await page.locator("#metrics").textContent())!).foldCount;
+        await page.click("#" + action);
+        const frames = await page.evaluate(async ({ timeout, target }) => {
+          const slider = document.querySelector<HTMLInputElement>("#traj-slider")!;
+          const fold = document.querySelector<HTMLButtonElement>("#btn-fold")!;
+          const play = document.getElementById("btn-play")!;
+          const metrics = document.getElementById("metrics")!;
+          const last = JSON.parse(metrics.textContent!).steps;
+          const start = performance.now();
+          let complete = 0;
+          const seen: number[] = [];
+          while (performance.now() - start < timeout) {
+            const value = Number(slider.value);
+            // While folding, the slider max grows with the number of available frames.
+            if (value < last || seen.length) {
+              if (value < (seen.at(-1) ?? 0)) throw Error("Trajectory rewound");
+              if (value !== seen.at(-1)) seen.push(value);
+            }
+            if (!fold.disabled && value === last && play.textContent!.includes("PLAY")
+                && JSON.parse(metrics.textContent!).foldCount === target) {
+              if (!complete) complete = performance.now();
+              if (performance.now() - complete > 600) return seen;
+            } else if (complete) throw Error("Unexpected replay after completion");
+            await new Promise(requestAnimationFrame);
+          }
+          throw Error("Timed out waiting for final trajectory frame");
+        }, { timeout: opts.timeoutMs, target: before + Number(action === "btn-fold") });
+        if (action === "btn-play" && frames.length < 2) throw Error("Replay did not advance");
+        console.log(action, "held final frame", frames.length, "observed positions");
+      }
+    }
+
     if (opts.measureFrames) {
       // Sample the application's completed-frame notifications, independently of display refresh.
       const result = await page.evaluate(({ count, timeout }) => new Promise((done, reject) => {
@@ -234,14 +298,9 @@ async function main() {
     const hasPageErrorFlag = await page.evaluate(
       () => document.body.dataset.error === "true",
     );
-    const statusText = await page
-      .locator("#status")
-      .textContent()
-      .catch(() => null);
-    const metricsText = await page
-      .locator("#metrics")
-      .textContent()
-      .catch(() => null);
+    const [statusText, metricsText] = await page.evaluate(() =>
+      ["status", "metrics"].map((id) => document.getElementById(id)?.textContent ?? null),
+    );
 
     if (opts.screenshot) {
       mkdirSync(dirname(opts.screenshot), { recursive: true });

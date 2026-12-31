@@ -46,6 +46,8 @@ pnpm verify:browser -- [options]
 | `--timeout <ms>` | `15000` | Timeout waiting for page load and `--wait-for`. |
 | `--fake-camera` | off | Use Chromium synthetic camera and simulated permission, e.g. `--page depth.html --fake-camera --wait-ms 20000`. |
 | `--camera-file <file.y4m>` | none | Simulate camera capture with a prerecorded Y4M file. Enables `--fake-camera`. |
+| `--check-wgsl` | off | Open the WGSL inspector, check computed token colors and select a second shader. |
+| `--check-playback` | off | After the opening Fold animation, test a new fold and a manual replay for unexpected rewinds. |
 | `--measure-frames <count>` | none | After waiting, measure completed frame rate and median/p95 processing ms from depth demo `#metrics` updates. |
 | `--upload <sel>=<path>` | none | Set a file input after fills, before clicks. |
 | `--headed` | `false` | Launch a visible Chromium window instead of headless mode. |

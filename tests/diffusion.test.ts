@@ -21,6 +21,39 @@ describe("Diffusion Engine Kernels & Primitives", () => {
     ctx.destroy();
   });
 
+  it("masks the last partial four-key attention group and the last query group", async () => {
+    if (!ctx.hasSubgroups) return;
+    const rows = 5, keys = 513, dim = 64;
+    const data = (n: number, scale: number) => Float32Array.from({ length: n * dim }, (_, i) => Math.sin(i * scale));
+    const q = data(rows, 0.17), k = data(keys, 0.43), v = data(keys, 0.71);
+    // A repeated padded key would measurably bias every output channel.
+    v.fill(50, (keys - 1) * dim);
+    const bufs = [new Float32Array(q.length), q, k, v].map((x) => {
+      const b = ctx.bufferPool.acquireStorage(x.byteLength);
+      ctx.bufferPool.upload(b, x);
+      return b;
+    });
+    try {
+      const { wgsl } = compileMultiHeadAttnIR(rows, keys, 1, dim, false, false, true);
+      await ctx.executor.runBatch([{ key: wgsl, wgsl, buffers: bufs, workgroups: [2, 1, 1] }]);
+      const actual = await ctx.bufferPool.readFloat32(bufs[0]!, q.length);
+      for (let i = 0; i < rows; i++) {
+        const acc = new Float64Array(dim);
+        let total = 0;
+        for (let j = 0; j < keys; j++) {
+          let dot = 0;
+          for (let c = 0; c < dim; c++) dot += q[i * dim + c]! * k[j * dim + c]!;
+          const weight = Math.exp(dot / 8);
+          total += weight;
+          for (let c = 0; c < dim; c++) acc[c]! += weight * v[j * dim + c]!;
+        }
+        for (let c = 0; c < dim; c++) expect(actual[i * dim + c]).toBeCloseTo(acc[c]! / total, 5);
+      }
+    } finally {
+      for (const b of bufs) ctx.bufferPool.release(b);
+    }
+  });
+
   it("produces exact SD-Turbo Euler trailing timesteps and sigmas", () => {
     const s1 = buildEulerTrailingSchedule(1);
     expect(s1.timesteps).toEqual([999]);

@@ -72,7 +72,7 @@ describe("Tiled 16x16 3DGS Forward & Backward Rasterizer Verification", () => {
     ctx.destroy();
   });
 
-  it("matches f64 CPU reference on Forward and Central Finite-Diff Gradcheck on Backward", async () => {
+  it.each([false, true])("checks forward and backward against f64, subgroups requested=%s", async (sg) => {
     const W = 24;
     const H = 24;
     const G = 4;
@@ -106,7 +106,7 @@ describe("Tiled 16x16 3DGS Forward & Backward Rasterizer Verification", () => {
     const target = new Float32Array(W * H * 3);
     for (let i = 0; i < target.length; i++) target[i] = ((i * 37) % 100) / 100;
 
-    const raster = new TiledSplatRasterizer(W, H, G, ctx);
+    const raster = new TiledSplatRasterizer(W, H, G, { ...ctx, hasSubgroups: sg && ctx.hasSubgroups });
     const packedBuf = ctx.bufferPool.acquireStorage(G * 12 * 4);
     const sortedBuf = ctx.bufferPool.acquireStorage(G * 4);
     const imgBuf = ctx.bufferPool.acquireStorage(W * H * 3 * 4);
@@ -157,7 +157,7 @@ describe("Tiled 16x16 3DGS Forward & Backward Rasterizer Verification", () => {
         const gpuGrad = gpuGrads[g * 9 + k]!;
         const diff = Math.abs(gpuGrad - numGrad);
         const tol = 2e-4 + 2e-3 * Math.abs(numGrad);
-        if (diff > tol) {
+        if (!(diff <= tol)) {
           throw new Error(
             `Tiled bwd gradcheck mismatch g=${g} param=${k}: gpu=${gpuGrad} vs num=${numGrad} (diff=${diff})`,
           );
@@ -172,7 +172,7 @@ describe("Tiled 16x16 3DGS Forward & Backward Rasterizer Verification", () => {
     expect(ctx.bufferPool.getStats().activeBuffers).toBe(0);
   });
 
-  it("matches f64 Central Finite-Diff Gradcheck on Smooth-L1 + MSE loss mode", async () => {
+  it.each([false, true])("checks smooth-L1 + MSE gradients against f64, subgroups requested=%s", async (sg) => {
     const W = 20;
     const H = 20;
     const G = 3;
@@ -201,7 +201,7 @@ describe("Tiled 16x16 3DGS Forward & Backward Rasterizer Verification", () => {
     const target = new Float32Array(W * H * 3);
     for (let i = 0; i < target.length; i++) target[i] = ((i * 53) % 100) / 100;
 
-    const raster = new TiledSplatRasterizer(W, H, G, ctx, "l1_mse");
+    const raster = new TiledSplatRasterizer(W, H, G, { ...ctx, hasSubgroups: sg && ctx.hasSubgroups }, "l1_mse");
     const packedBuf = ctx.bufferPool.acquireStorage(G * 12 * 4);
     const sortedBuf = ctx.bufferPool.acquireStorage(G * 4);
     const imgBuf = ctx.bufferPool.acquireStorage(W * H * 3 * 4);
@@ -243,7 +243,7 @@ describe("Tiled 16x16 3DGS Forward & Backward Rasterizer Verification", () => {
         const gpuGrad = gpuGrads[g * 9 + k]!;
         const diff = Math.abs(gpuGrad - numGrad);
         const tol = 1e-4 + 2e-3 * Math.abs(numGrad);
-        if (diff > tol) {
+        if (!(diff <= tol)) {
           throw new Error(
             `l1_mse bwd gradcheck mismatch g=${g} param=${k}: gpu=${gpuGrad} vs num=${numGrad} (diff=${diff})`,
           );

@@ -50,6 +50,7 @@ export interface KernelInspectionData {
   readonly jitAdamUOps: number;
   readonly totalKernelsPerStep: number;
   readonly useF16: boolean;
+  readonly useSubgroups: boolean;
   readonly maxTileSplats: number;
   readonly stageGpuMs: {
     readonly projMs: number | null;
@@ -1493,8 +1494,10 @@ export class FastSplat3DTrainer {
         workgroupSize: "16×16×1 (256)",
         dispatchGrid: tileGrid,
         bindings: 8,
-        sharedMem: "9 KB",
-        summary: "Zero tile culling (reuses FWD lists) + fused 9-ch reduction (8 barriers) + 9-thread parallel CAS atomics",
+        sharedMem: this.ctx.hasSubgroups ? "0 B" : "12 KiB",
+        summary: this.ctx.hasSubgroups
+          ? "Subgroup sums over nine gradient channels with atomic updates from one lane per subgroup"
+          : "Shared-memory reduction of nine gradient channels with parallel atomic updates",
         wgsl: shaders.bwdWGSL.trim(),
       },
       {
@@ -1543,6 +1546,7 @@ export class FastSplat3DTrainer {
       jitAdamUOps: adamUOps,
       totalKernelsPerStep: projKernels.length + adamKernels.length + 6,
       useF16: shaders.useF16,
+      useSubgroups: this.ctx.hasSubgroups,
       maxTileSplats: shaders.maxTileSplats,
       stageGpuMs: { ...this.lastStageGpuMs },
     };

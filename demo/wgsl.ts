@@ -20,3 +20,19 @@ export function highlightWGSL(source: string): string {
     return `<span class="wg-${kind}">${escapeText(token)}</span>`;
   });
 }
+
+// Compiler IR uses semicolon comments and SSA names. Escape the original
+// text once so punctuation in a comment can never turn into markup.
+export function highlightIR(source: string): string {
+  const irTokens = /;[^\n]*|[%@][\w.]+|\b[A-Za-z_]\w*(?:\.\w+)*|\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b|[&<>]/g;
+  return source.replace(irTokens, (token: string) => {
+    let kind: string;
+    if (token.startsWith(";")) kind = "cmt";
+    else if (/^[@%]/.test(token)) kind = "attr";
+    else if (/^\d/.test(token)) kind = "num";
+    else if (types.test(token)) kind = "type";
+    else if (/^[A-Z][A-Z_0-9]+(?:\.|$)/.test(token)) kind = "kw";
+    else return escapeText(token);
+    return `<span class="wg-${kind}">${escapeText(token)}</span>`;
+  });
+}

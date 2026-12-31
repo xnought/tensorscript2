@@ -1,4 +1,4 @@
-import { highlightWGSL } from "./wgsl.js";
+import { highlightIR, highlightWGSL } from "./wgsl.js";
 import {
   type Camera3D,
   FastSplat3DTrainer,
@@ -162,10 +162,6 @@ let kernelInspectorBuiltForStep = -1;
 let selectedKernelId = "tiled_fwd";
 let cachedKernelData: KernelInspectionData | null = null;
 
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
 function setKernelTab(tabId: string): void {
   document.querySelectorAll<HTMLButtonElement>("[data-ktab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.ktab === tabId);
@@ -185,7 +181,7 @@ function buildStageIRText(entry: KernelInspectionData["kernels"][number], data: 
         : entry.id === "tiled_fwd"
           ? ["SOA_48B_PACKING", "PREFIX_SUM_CULL", data.useF16 ? "F16_COLOR_ACCUM" : "F32_ACCUM", "EMPTY_CHUNK_SKIP"]
           : entry.id === "tiled_bwd"
-            ? ["ZERO_CULL_FWD_REUSE", "FUSED_9CH_REDUCE_8BAR", "PARALLEL_9TH_CAS_ATOMIC"]
+            ? ["FWD_LIST_REUSE", data.useSubgroups ? "SUBGROUP_ADD" : "WORKGROUP_REDUCE", "ATOMIC_CAS"]
             : ["SOA_48B_PACKING", "COALESCED_VEC4"];
 
   const irKind = isJit ? "UOP_GRAPH_IR (FUSED BY scheduleGraph)" : "KERNEL_IR (CUSTOM_OP LOWERED TO WGSL)";
@@ -231,12 +227,12 @@ function buildStageIRText(entry: KernelInspectionData["kernels"][number], data: 
     );
   } else if (entry.id === "tiled_bwd") {
     lines.push(
-      `KERNEL_IR @tiled_raster_bwd [tile=16x16, barriers=8] {`,
+      `KERNEL_IR @tiled_raster_bwd [tile=16x16, barriers=${data.useSubgroups ? 0 : 10}] {`,
       `  %nSplats = LOAD %fwdTileCount[tileId]  ; reuses FWD tile list!`,
       `  FOR %k in 0..%nSplats:`,
       `    %g9 = COMPUTE_9CH_GRAD(%dL_dImg, %splats48B[%fwdTileList[%k]])`,
-      `    REDUCE_9CH_COOPERATIVE(%g9) [8 workgroupBarriers]`,
-      `    IF tid < 9: ATOMIC_CAS_F32_ADD(%gradBuf[%sIdx * 9 + tid], %g9[tid])`,
+      `    %sum = ${data.useSubgroups ? "SUBGROUP_ADD" : "WORKGROUP_REDUCE"}(%g9)`,
+      `    IF ${data.useSubgroups ? "subgroupElect()" : "tid < 9"}: ATOMIC_CAS_F32_ADD(%gradBuf, %sum)`,
       `}`,
     );
   } else {
@@ -248,17 +244,6 @@ function buildStageIRText(entry: KernelInspectionData["kernels"][number], data: 
     );
   }
   return lines.join("\n");
-}
-
-function highlightIR3dgs(src: string): string {
-  return escapeHtml(src)
-    .replace(/(;[^\n]*)/g, '<span class="wg-cmt">$1</span>')
-    .replace(
-      /\b(UOP_GRAPH|KERNEL_IR|DEFINE_LOCAL|FOR|IF|STORE|LOAD|MATMUL|PROJECT_PERSPECTIVE|EWA_SPLAT_JACOBIAN|INVERSE_2X2|SIGMOID|REVERSE_MODE_VJP|MUL|ADD|SUB|DIV|SQRT|AABB_TILE_INTERSECT|HILLIS_STEELE_PREFIX_SUM|COMPACT|ALPHA_BLEND_FRONT_TO_BACK|COMPUTE_9CH_GRAD|REDUCE_9CH_COOPERATIVE|ATOMIC_CAS_F32_ADD|CONST|TRANSFORM)\b/g,
-      '<span class="wg-kw">$1</span>',
-    )
-    .replace(/(%[a-zA-Z0-9_]+|@[a-zA-Z0-9_]+)/g, '<span class="wg-attr">$1</span>')
-    .replace(/\b(f32|f16|u32|vec4|array)\b/g, '<span class="wg-type">$1</span>');
 }
 
 function selectKernelForWgsl(id: string, switchTab = false): void {
@@ -273,7 +258,7 @@ function selectKernelForWgsl(id: string, switchTab = false): void {
 
       irMetaEl.textContent = `${entry.stage} // ${entry.name}   |   KIND: ${entry.kind}   |   WG: ${entry.workgroupSize}`;
       irSummaryEl.textContent = entry.summary;
-      irCodeEl.innerHTML = highlightIR3dgs(buildStageIRText(entry, cachedKernelData));
+      irCodeEl.innerHTML = highlightIR(buildStageIRText(entry, cachedKernelData));
     }
   }
   dagGridEl.querySelectorAll<HTMLElement>(".dag-node").forEach((el) => {
@@ -356,18 +341,20 @@ function renderKernelWorkbench(data: KernelInspectionData): void {
       chip: "0-BWD CULL",
       stage: "03 → 04",
       state: "ACTIVE",
-      short: "3.2× BWD",
-      mechanism: "Forward exports occlusion-trimmed tile lists; backward does zero tile culling + fused 9-ch reduction (8 barriers)",
-      impact: "3.2× faster backward rasterizer",
+      short: "REUSE",
+      mechanism: "Forward exports occlusion-trimmed tile lists for the backward pass",
+      impact: "No second tile culling pass",
     },
     {
-      id: "PARALLEL_9CH_ATOMICS",
-      chip: "9-THRD CAS",
+      id: "GRADIENT_REDUCTION",
+      chip: data.useSubgroups ? "SUBGROUP" : "SHARED",
       stage: "04",
       state: "ACTIVE",
-      short: "EXACT F32",
-      mechanism: "9 threads commit all IEEE-754 CAS f32 gradients in parallel + coalesced vec4<f32> splat loads",
-      impact: "2.16× faster end-to-end GPU step",
+      short: "9-CH SUM",
+      mechanism: data.useSubgroups
+        ? "Subgroup sums with one elected lane committing nonzero gradients"
+        : "Shared-memory tree reduction with nine parallel atomic updates",
+      impact: data.useSubgroups ? "No workgroup barriers" : "One reduction for all nine channels",
     },
     {
       id: "RADIX_DEPTH_SORT",

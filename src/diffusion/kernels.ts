@@ -726,7 +726,27 @@ fn main(
   var maxS: f32 = -1e30;
   var sumE: f32 = 0.0;
 
-  for (var kv: u32 = 0u; kv < ${mKv}u; kv++) {
+${!causal && mKv >= 512 ? `  // Combine four keys per online softmax update. Clamp tail loads, then
+  // mask the padded scores before the max and their weights before the sum.
+  for (var kv = 0u; kv < ${mKv}u; kv += 4u) {
+    let ix = kv + vec4u(0, 1, 2, 3);
+    let base = min(ix, vec4u(${mKv - 1}u)) * d4 + (hOff4 + lane);
+    var scores = vec4f(dot(qVal, kBuf[base.x]), dot(qVal, kBuf[base.y]),
+                       dot(qVal, kBuf[base.z]), dot(qVal, kBuf[base.w]));
+    scores += subgroupShuffleXor(scores, 8u);
+    scores += subgroupShuffleXor(scores, 4u);
+    scores += subgroupShuffleXor(scores, 2u);
+    scores += subgroupShuffleXor(scores, 1u);
+    let valid = ix < vec4u(${mKv}u);
+    scores = select(vec4f(-1e30), scores * ${scale}, valid);
+    let newMax = max(maxS, max(max(scores.x, scores.y), max(scores.z, scores.w)));
+    let rescale = exp(maxS - newMax);
+    let p = select(vec4f(0), exp(scores - newMax), valid);
+    sumE = sumE * rescale + dot(p, vec4f(1));
+    maxS = newMax;
+    acc = acc * rescale + p.x * vBuf[base.x] + p.y * vBuf[base.y]
+                        + p.z * vBuf[base.z] + p.w * vBuf[base.w];
+  }` : `  for (var kv: u32 = 0u; kv < ${mKv}u; kv++) {
     let kBase: u32 = kv * d4 + hOff4;
     var pDot: f32 = dot(qVal, kBuf[kBase + lane]);
     // 16-lane butterfly reduction (reduces AND broadcasts exact dot to all 16 lanes in 4 instructions!)
@@ -742,7 +762,7 @@ fn main(
     sumE = sumE * rescale + p;
     maxS = newMax;
     acc = acc * rescale + p * vBuf[kBase + lane];
-  }
+  }`}
 
   if (validQ) {
     outY[qBase + lane] = acc * (1.0 / max(sumE, 1e-12));
@@ -751,7 +771,7 @@ fn main(
     const kind = causal ? "CAUSAL_SELF_ATTN" : "ONLINE_SELF_ATTN";
     return wrapCustomIR(kind, [16, 4, 1], wgsl, ["ONLINE_FLASH_ATTN", "SUBGROUP_REDUCE", "VECTORIZE_VEC4"], [
       `${kind}.subgroup16 Q[${mQ}, ${D}] @ K[${mKv}, ${D}]^T (heads=${nHeads}, headDim=${headDim})`,
-      `ZERO-BARRIER 16-lane subgroupShuffleXor dot + coalesced vec4 K/V (8 regs/thread)`,
+      `16-lane subgroupShuffleXor dot + coalesced vec4 K/V`,
     ]);
   }
 

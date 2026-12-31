@@ -188,6 +188,7 @@ export class LlmEngine {
   // Pre-built & pre-bound dispatch plan (reused every single token with ZERO per-token allocations!)
   private readonly tokenDispatches: DispatchSpec[] = [];
   private readonly preparedDispatches: PreparedDispatch[];
+  private readonly prefillDispatches: PreparedDispatch[];
   private readonly tokenReadbackBuf: GPUBuffer;
   private readonly stageBuckets: ("attnProj" | "attnKv" | "ffnMoe" | "lmHead")[] = [];
   private pos = 0;
@@ -322,8 +323,9 @@ export class LlmEngine {
       this.irDownResQ4_1 = compileQ4GemvIR("Q4_DOWN_RESIDUAL", ffnDim, dim, true, 1.0, this.config.residualScale, irOpts);
     }
 
-    this.buildTokenDispatchPlan();
+    const kvEnd = this.buildTokenDispatchPlan();
     this.preparedDispatches = this.ctx.executor.prepareBatch(this.tokenDispatches);
+    this.prefillDispatches = this.preparedDispatches.slice(0, kvEnd);
     this.tokenReadbackBuf = this.ctx.device.createBuffer({
       size: 16,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
@@ -557,7 +559,8 @@ export class LlmEngine {
     return LlmEngine.fromGgufSource(createMemoryGgufSource(bytes), ctx, maxSeq, onProgress);
   }
 
-  private buildTokenDispatchPlan(): void {
+  private buildTokenDispatchPlan(): number {
+    let kvEnd = 0;
     const { dim, ffnDim, nHeads, nKvHeads, vocabSize, numExperts, topK } = this.config;
     const qDim = nHeads * this.config.headDim;
     const kvDim = nKvHeads * this.config.headDim;
@@ -603,6 +606,7 @@ export class LlmEngine {
         { key: this.irQkRope.wgsl, wgsl: this.irQkRope.wgsl, buffers: ropeBufs, workgroups: [nHeads + nKvHeads, 1, 1], label: `l${l}_rope_kv` },
         "attnKv",
       );
+      kvEnd = this.tokenDispatches.length;
       push(
         { key: this.irGqa.wgsl, wgsl: this.irGqa.wgsl, buffers: [this.attnOutBuf, this.qkvBuf, this.kCaches[l]!, this.vCaches[l]!, this.posBuf], workgroups: [nHeads, 1, 1], label: `l${l}_gqa` },
         "attnKv",
@@ -714,6 +718,7 @@ export class LlmEngine {
       { key: this.irArgmax.wgsl, wgsl: this.irArgmax.wgsl, buffers: [this.tokenOutBuf, this.logitsBuf], workgroups: [1, 1, 1], label: "argmax" },
       "lmHead",
     );
+    return kvEnd;
   }
 
   resetConversation(): void {
@@ -786,12 +791,25 @@ export class LlmEngine {
     return entries;
   }
 
-  /** Run 1 token forward pass (prefill or decode) and return the next greedy token ID. */
-  async forwardToken(tokenId: number, profileGpu = false): Promise<LlmTokenTrace> {
-    if (this.pos >= this.config.maxSeq) {
+  // A prompt supplies the next input, so only the final token needs logits.
+  // Earlier tokens stop at the last layer's KV write. Queue ordering protects
+  // the shared scratch buffers between uploads, without a per-token readback.
+  async prefill(ids: readonly number[]): Promise<LlmTokenTrace> {
+    if (!ids.length) throw new Error("[LlmEngine] Empty prompt");
+    if (this.pos + ids.length > this.config.maxSeq) {
       throw new Error(`[LlmEngine] Sequence length exceeded maxSeq=${this.config.maxSeq}`);
     }
-    const t0 = performance.now();
+    for (let i = 0; i < ids.length - 1; i++) {
+      this.uploadToken(ids[i]!);
+      await this.ctx.executor.runPreparedBatch(this.prefillDispatches);
+      this.pos++;
+      // Bound queued work and let the browser service UI events on long prompts.
+      if ((i + 1) % 32 === 0) await this.ctx.device.queue.onSubmittedWorkDone();
+    }
+    return this.forwardToken(ids[ids.length - 1]!);
+  }
+
+  private uploadToken(tokenId: number): void {
     const { dim, embedScale } = this.config;
 
     // 1. Exact embedding lookup on CPU (4-8 KB upload)
@@ -815,6 +833,15 @@ export class LlmEngine {
     this.posU32[0] = this.pos;
     this.ctx.bufferPool.upload(this.xBuf, rowSlice);
     this.ctx.bufferPool.upload(this.posBuf, this.posU32);
+  }
+
+  /** Run 1 token forward pass (prefill or decode) and return the next greedy token ID. */
+  async forwardToken(tokenId: number, profileGpu = false): Promise<LlmTokenTrace> {
+    if (this.pos >= this.config.maxSeq) {
+      throw new Error(`[LlmEngine] Sequence length exceeded maxSeq=${this.config.maxSeq}`);
+    }
+    const t0 = performance.now();
+    this.uploadToken(tokenId);
 
     // 2. Run ALL layers + LM Head + Argmax + 4-byte token copy in ONE single queue.submit()!
     const batch = await this.ctx.executor.runPreparedBatch(this.preparedDispatches, profileGpu, {
@@ -887,10 +914,7 @@ export class LlmEngine {
     const promptIds = this.tokenizer.encode(prompt);
 
     const tPrefill0 = performance.now();
-    let lastTrace!: LlmTokenTrace;
-    for (let i = 0; i < promptIds.length; i++) {
-      lastTrace = await this.forwardToken(promptIds[i]!, false);
-    }
+    const lastTrace = await this.prefill(promptIds);
     const prefillMs = performance.now() - tPrefill0;
 
     const maxNew = Math.min(requestedMaxNew, Math.max(0, this.config.maxSeq - this.pos - 1));

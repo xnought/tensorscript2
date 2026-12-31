@@ -1,6 +1,6 @@
 import { dismissBootScreen, setBootProgress, setBootStep } from "./boot.js";
 import { RangeProgress } from "./fold-progress.js";
-import { highlightWGSL } from "./wgsl.js";
+import { highlightIR, highlightWGSL } from "./wgsl.js";
 import { FoldEngine, type FoldKernelEntry, type FoldStage } from "../src/fold/engine.js";
 import { EsmEngine } from "../src/fold/esm.js";
 import {
@@ -100,7 +100,7 @@ let playTimer: number | null = null;
 /** Trunk block shown in the attention pane. Block 5 (index 4) is the most contact-like: its top long-range pairs are real contacts ~70% of the time. */
 let attnBlock = 4;
 let boundKey = "";
-let inspectorMode: "ir" | "wgsl" = "ir";
+let inspectorMode: "ir" | "wgsl" = "wgsl";
 let selectedKernel = "";
 let foldCount = 0;
 /** Sequence of the fold in flight, and whether a newer request wants it stopped. */
@@ -127,7 +127,10 @@ async function urlExists(url: string): Promise<boolean> {
 }
 
 async function openWeights(w: WeightFile): Promise<GgufSource> {
-  if (await urlExists(`${LOCAL_BASE}/${w.file}`)) return createUrlGgufSource(`${LOCAL_BASE}/${w.file}`);
+  // GitHub Pages has no local model cache. Avoid failed HEAD requests there.
+  if (location.hostname !== "xnought.github.io" && await urlExists(`${LOCAL_BASE}/${w.file}`)) {
+    return createUrlGgufSource(`${LOCAL_BASE}/${w.file}`);
+  }
   return createUrlGgufSource(CUSTOM_BASE ? `${CUSTOM_BASE}/${w.file}` : w.remote);
 }
 
@@ -764,7 +767,7 @@ function renderKernelInspector(): void {
     b.textContent = p;
     passes.appendChild(b);
   }
-  if (inspectorMode === "ir") $("wgsl-view").textContent = cur.irText;
+  if (inspectorMode === "ir") $("wgsl-view").innerHTML = highlightIR(cur.irText);
   else $("wgsl-view").innerHTML = highlightWGSL(cur.wgsl.trim());
 }
 
@@ -843,20 +846,17 @@ function startPlayback(from: number): void {
   if (!run || run.frames.length < 2 || isFolding) return;
   const n = run.frames.length;
   let idx = from >= n - 1 ? 0 : from;
+  // Draw the first frame immediately, before the loader fades or the next paint.
+  selectFrame(idx);
   $("btn-play").textContent = "■ STOP";
   playTimer = window.setInterval(() => {
-    selectFrame(idx);
+    selectFrame(++idx);
     if (idx >= n - 1) {
       stopPlayback();
       return;
     }
-    idx++;
   }, Math.max(16, Math.min(260, 3600 / n)));
 }
-
-/** Folds that finish faster than this are replayed from noise so the whole trajectory can be watched. */
-const AUTOPLAY_BELOW_MS = 2500;
-let autoplayPending = false;
 
 async function runFold(live: boolean): Promise<void> {
   // An explicit fold supersedes any queued live-typing fold (which would overwrite it with fewer steps).
@@ -997,7 +997,6 @@ async function runFold(live: boolean): Promise<void> {
     renderKernelInspector();
     foldCount++;
     writeMetrics();
-    autoplayPending = !live && result.totalMs < AUTOPLAY_BELOW_MS;
   } catch (err) {
     console.error("[FoldUI] fold failed:", err);
     setStatus(`ERROR: ${err instanceof Error ? err.message : String(err)}`, true);
@@ -1006,14 +1005,10 @@ async function runFold(live: boolean): Promise<void> {
     isFolding = false;
     $<HTMLButtonElement>("btn-fold").disabled = false;
     updateLamps();
-    const replay = autoplayPending;
-    autoplayPending = false;
     if (pending) {
       const next = pending;
       pending = null;
       void runFold(next.live);
-    } else if (replay) {
-      startPlayback(0);
     }
   }
 }
@@ -1136,6 +1131,8 @@ async function boot(): Promise<void> {
     setBootStep(3, "done", "ONLINE");
     setBootProgress(100, "READY");
 
+    // Only the initial fold was hidden. Subsequent folds already animate live.
+    if (params.get("bench") !== "1") startPlayback(0);
     dismissBootScreen();
     if (params.get("bench") === "1") {
       // Holds the fold lock: the engine must not be re-bound by the UI while it is being timed.

@@ -1,5 +1,5 @@
 import { dismissBootScreen, setBootProgress, setBootStep } from "./boot.js";
-import { highlightWGSL } from "./wgsl.js";
+import { highlightIR, highlightWGSL } from "./wgsl.js";
 import {
   DiffusionEngine,
   type DiffusionKernelEntry,
@@ -196,7 +196,7 @@ function toggleTrajectoryAnim() {
 
 let kernelEntries: DiffusionKernelEntry[] = [];
 let selectedKernelId = "";
-let inspectorMode: "ir" | "wgsl" = "ir";
+let inspectorMode: "ir" | "wgsl" = "wgsl";
 
 function renderKernelInspector() {
   if (!engine) return;
@@ -230,7 +230,7 @@ function renderKernelInspector() {
       span.textContent = p;
       passesEl.appendChild(span);
     }
-    if (inspectorMode === "ir") $("wgsl-view").textContent = active.irText;
+    if (inspectorMode === "ir") $("wgsl-view").innerHTML = highlightIR(active.irText);
     else $("wgsl-view").innerHTML = highlightWGSL(active.wgsl.trim());
   }
 }

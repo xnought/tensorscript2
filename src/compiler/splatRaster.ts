@@ -210,8 +210,7 @@ ${buildChunkedTileCullWGSL(G, maxTileSplats)}
 /**
  * Tiled 16x16 WebGPU Backward 3DGS Rasterizer!
  * - ZERO tile culling: reads pre-culled, occlusion-trimmed tile lists directly from Forward!
- * - Fused 9-channel workgroup reduction (smemA/B/C): 27 -> 8 barriers per splat (3.4x fewer!)
- * - 9-thread parallel IEEE-754 f32 CAS atomicAdd commit!
+ * - Reduce nine channels per subgroup, or use a shared-memory tree on portable WebGPU.
  * - Coalesced vec4<f32> packed loads!
  */
 export function buildTiledSplatBackwardWGSL(
@@ -219,6 +218,7 @@ export function buildTiledSplatBackwardWGSL(
   H: number,
   G: number,
   lossMode: SplatLossMode = "mse",
+  subgroups = false,
 ): string {
   const maxTileSplats = Math.min(G, 2048);
   const tilesX = Math.ceil(W / 16);
@@ -236,7 +236,57 @@ export function buildTiledSplatBackwardWGSL(
     dG = (predImg[pIdx * 3u + 1u] - targetImg[pIdx * 3u + 1u]) * 2.0;
     dB = (predImg[pIdx * 3u + 2u] - targetImg[pIdx * 3u + 2u]) * 2.0;`;
 
+  // The subgroup path needs no shared scratch or workgroup barriers. Only
+  // the elected lane commits each nonzero partial sum to the global buffer.
+  const reduce = subgroups
+    ? `let a = subgroupAdd(vec3<f32>(gPU, gPV, gCA));
+    let b = subgroupAdd(vec3<f32>(gCB, gCC, gOp));
+    let c = subgroupAdd(vec3<f32>(gR, gG, gB));
+    if (subgroupElect()) {
+      ${["a.x", "a.y", "a.z", "b.x", "b.y", "b.z", "c.x", "c.y", "c.z"]
+        .map((value, i) => `if (${value} != 0.0) { atomicAddF32(g * 9u + ${i}u, ${value}); }`)
+        .join("\n      ")}
+    }`
+    : `// Fused 9-channel workgroup reduction (1 tree instead of 3 -> 3.4x fewer barriers!)
+    smemA[tid] = vec3<f32>(gPU, gPV, gCA);
+    smemB[tid] = vec3<f32>(gCB, gCC, gOp);
+    smemC[tid] = vec3<f32>(gR, gG, gB);
+    workgroupBarrier();
+
+    for (var st: u32 = 128u; st > 0u; st >>= 1u) {
+      if (tid < st) {
+        smemA[tid] += smemA[tid + st];
+        smemB[tid] += smemB[tid + st];
+        smemC[tid] += smemC[tid + st];
+      }
+      workgroupBarrier();
+    }
+
+    // 9-thread parallel atomic commit (all 9 gradient slots committed simultaneously!)
+    if (tid < 9u) {
+      let a0 = smemA[0];
+      let b0 = smemB[0];
+      let c0 = smemC[0];
+      var vOut: f32 = 0.0;
+      switch (tid) {
+        case 0u: { vOut = a0.x; }
+        case 1u: { vOut = a0.y; }
+        case 2u: { vOut = a0.z; }
+        case 3u: { vOut = b0.x; }
+        case 4u: { vOut = b0.y; }
+        case 5u: { vOut = b0.z; }
+        case 6u: { vOut = c0.x; }
+        case 7u: { vOut = c0.y; }
+        default: { vOut = c0.z; }
+      }
+      if (vOut != 0.0) {
+        atomicAddF32(g * 9u + tid, vOut);
+      }
+    }
+    workgroupBarrier();`;
+
   return `
+${subgroups ? "enable subgroups;" : ""}
 @group(0) @binding(0) var<storage, read_write> gradAtomic: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> packed: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> inTileIndices: array<u32>;
@@ -246,9 +296,9 @@ export function buildTiledSplatBackwardWGSL(
 @group(0) @binding(6) var<storage, read> inLastK: array<u32>;
 @group(0) @binding(7) var<storage, read> inTileCounts: array<u32>;
 
-var<workgroup> smemA: array<vec3<f32>, 256>;
+${subgroups ? "" : `var<workgroup> smemA: array<vec3<f32>, 256>;
 var<workgroup> smemB: array<vec3<f32>, 256>;
-var<workgroup> smemC: array<vec3<f32>, 256>;
+var<workgroup> smemC: array<vec3<f32>, 256>;`}
 
 fn atomicAddF32(slot: u32, val: f32) {
   var oldBits: u32 = atomicLoad(&gradAtomic[slot]);
@@ -362,43 +412,7 @@ fn main(
       }
     }
 
-    // Fused 9-channel workgroup reduction (1 tree instead of 3 -> 3.4x fewer barriers!)
-    smemA[tid] = vec3<f32>(gPU, gPV, gCA);
-    smemB[tid] = vec3<f32>(gCB, gCC, gOp);
-    smemC[tid] = vec3<f32>(gR, gG, gB);
-    workgroupBarrier();
-
-    for (var st: u32 = 128u; st > 0u; st >>= 1u) {
-      if (tid < st) {
-        smemA[tid] += smemA[tid + st];
-        smemB[tid] += smemB[tid + st];
-        smemC[tid] += smemC[tid + st];
-      }
-      workgroupBarrier();
-    }
-
-    // 9-thread parallel atomic commit (all 9 gradient slots committed simultaneously!)
-    if (tid < 9u) {
-      let a0 = smemA[0];
-      let b0 = smemB[0];
-      let c0 = smemC[0];
-      var vOut: f32 = 0.0;
-      switch (tid) {
-        case 0u: { vOut = a0.x; }
-        case 1u: { vOut = a0.y; }
-        case 2u: { vOut = a0.z; }
-        case 3u: { vOut = b0.x; }
-        case 4u: { vOut = b0.y; }
-        case 5u: { vOut = b0.z; }
-        case 6u: { vOut = c0.x; }
-        case 7u: { vOut = c0.y; }
-        default: { vOut = c0.z; }
-      }
-      if (vOut != 0.0) {
-        atomicAddF32(g * 9u + tid, vOut);
-      }
-    }
-    workgroupBarrier();
+    ${reduce}
   }
 }`;
 }
@@ -592,7 +606,7 @@ export class TiledSplatRasterizer {
     lossMode: SplatLossMode = "mse",
   ) {
     this.fwdWGSL = buildTiledSplatForwardWGSL(width, height, numGaussians, ctx.hasF16);
-    this.bwdWGSL = buildTiledSplatBackwardWGSL(width, height, numGaussians, lossMode);
+    this.bwdWGSL = buildTiledSplatBackwardWGSL(width, height, numGaussians, lossMode, ctx.hasSubgroups);
     this.unpackWGSL = buildUnpackGradsWGSL(numGaussians, width, height);
     this.grid = [Math.ceil(width / 16), Math.ceil(height / 16), 1];
     this.gradAtomicBuf = ctx.bufferPool.acquireStorage(numGaussians * 9 * 4);

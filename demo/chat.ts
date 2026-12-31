@@ -4,7 +4,7 @@ import { dismissBootScreen, setBootProgress, setBootStep, showBootScreen } from 
  * Runs IBM Granite-3.1-1B-A400M (32-expert Top-8 MoE, Q4_0, ~0.8 GiB VRAM)
  * 100% locally on WebGPU with live hardware timestamp-query stage traces & MoE expert routing.
  */
-import { highlightWGSL } from "./wgsl.js";
+import { highlightIR, highlightWGSL } from "./wgsl.js";
 import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 import { createUrlGgufSource } from "../src/llm/gguf.js";
 import { LlmEngine, type LlmKernelEntry, type LlmTokenTrace } from "../src/llm/engine.js";
@@ -85,7 +85,7 @@ let ctx: RuntimeContext | null = null;
 let engine: LlmEngine | null = null;
 let kernels: LlmKernelEntry[] = [];
 let selectedKernelIdx = 0;
-let inspectMode: "ir" | "wgsl" = "ir";
+let inspectMode: "ir" | "wgsl" = "wgsl";
 let history: ChatMessage[] = [];
 let generating = false;
 let stopRequested = false;
@@ -136,21 +136,6 @@ function renderMoeGrid(numExperts: number, active?: readonly number[]): void {
     const cell = moeGrid.children[i] as HTMLElement;
     cell.classList.toggle("active", activeSet.has(i));
   }
-}
-
-function highlightIR(src: string): string {
-  const esc = src
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  return esc
-    .replace(/(;[^\n]*)/g, `<span class="wg-cmt">$1</span>`)
-    .replace(
-      /\b(DEFINE_GLOBAL|DEFINE_LOCAL|KERNEL|ALLOCA|STORE|LOAD|BARRIER\.workgroup|REDUCE_TREE\.sum|Q4_GEMV\.\w+|MOE_INDEXED_GEMV\.\w+|MOE_DOWN_WEIGHTED_SUM\.\w+|HOIST_LOCAL|FUSED_RESIDUAL_ADD|SWIGLU_CLAMP|UNPACK_F16|DOT_Q4_2ROW|DOT_Q4_PAIR|RMSNORM\.\S+|ROPE\.\S+|SCATTER|SOFTMAX|TOP_K|RANGE|IF|ELSE|FOR|RET)\b/g,
-      `<span class="wg-kw">$1</span>`,
-    )
-    .replace(/(%[a-zA-Z0-9_]+|@[a-zA-Z0-9_]+)/g, `<span class="wg-attr">$1</span>`)
-    .replace(/\b(f32|u32|i32|bool|vec2|vec3|vec4|array|ptr)\b/g, `<span class="wg-type">$1</span>`);
 }
 
 function renderSelectedKernel(): void {
@@ -240,6 +225,8 @@ async function openModelSource(spec: ModelSpec) {
 }
 
 async function loadModel(modelId: ModelId): Promise<void> {
+  document.body.dataset.ready = "false";
+  delete document.body.dataset.error;
   modelSelect.value = modelId;
   const url = new URL(window.location.href);
   if (url.searchParams.get("model") !== modelId) {
@@ -302,10 +289,12 @@ async function loadModel(modelId: ModelId): Promise<void> {
     );
 
     dismissBootScreen();
+    document.body.dataset.ready = "true";
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setBootProgress(100, `ERROR: ${msg}`);
     setBootStep(2, "error", "FAIL");
+    document.body.dataset.error = "true";
     console.error("[chat] load failed:", err);
   }
 }
@@ -368,10 +357,7 @@ async function sendPrompt(prompt: string): Promise<void> {
     }
 
     const tPrefill0 = performance.now();
-    let lastTrace!: LlmTokenTrace;
-    for (let i = 0; i < promptIds.length; i++) {
-      lastTrace = await engine.forwardToken(promptIds[i]!, false);
-    }
+    const lastTrace = await engine.prefill(promptIds);
     const prefillMs = performance.now() - tPrefill0;
     mPrefill.textContent = String(Math.round(prefillMs));
     setLeds(ledPrefill, Math.min(1, 300 / Math.max(prefillMs, 1)));
