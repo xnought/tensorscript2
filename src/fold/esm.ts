@@ -124,7 +124,11 @@ export class EsmEngine {
       return b;
     };
     try {
-      const st = await parseWeightsFromSource(source, { stripPrefixes: ["encoder.sentence_encoder.", "encoder."] });
+      const st = await parseWeightsFromSource(source, {
+        stripPrefixes: ["encoder.sentence_encoder.", "encoder."],
+        // The 16 views in one ESM2-3B transformer layer share a 150.06 MiB storage.
+        maxCachedStorageBytes: 160 * 1024 * 1024,
+      });
       const readF32 = async (key: string): Promise<Float32Array> => {
         const info = st.tensors.get(key);
         if (!info) throw new Error(`[EsmEngine] missing tensor: ${key}`);
@@ -144,6 +148,8 @@ export class EsmEngine {
       });
 
       const embed = await readF32("embed_tokens.weight");
+      // Both tensors share a ZIP storage with the embedding table.
+      const finalLn = await loadNorm("emb_layer_norm_after");
       const dim = st.tensors.get("embed_tokens.weight")!.shape[1]!;
       let depth = 0;
       while (st.tensors.has(`layers.${depth}.fc1.weight`)) depth++;
@@ -166,7 +172,6 @@ export class EsmEngine {
         // Let queued uploads drain so JS never holds more than one layer of weights.
         await ctx.device.queue.onSubmittedWorkDone();
       }
-      const finalLn = await loadNorm("emb_layer_norm_after");
       onProgress?.(100, "ESM2 READY");
       return new EsmEngine(ctx, embed, dim, layers, finalLn, owned, vram);
     } catch (err) {

@@ -1,3 +1,4 @@
+import { dismissBootScreen, setBootProgress, setBootStep } from "./boot.js";
 import { highlightWGSL } from "./wgsl.js";
 import {
   DiffusionEngine,
@@ -20,19 +21,6 @@ const LATENT_RGB_FACTORS: readonly [number, number, number][] = [
   [-0.158, 0.189, 0.264],
   [-0.184, -0.271, -0.473],
 ];
-
-function setBootStep(idx: number, state: "active" | "done" | "error", label: string) {
-  const el = $(`bstep-${idx}`);
-  el.className = `boot-step ${state}`;
-  $(`bstat-${idx}`).textContent = label;
-}
-
-function setBootProgress(pct: number, msg: string) {
-  const c = Math.max(0, Math.min(100, pct));
-  $("boot-bar").style.width = `${c}%`;
-  $("boot-pct").textContent = `${Math.round(c)}%`;
-  $("boot-msg").textContent = msg;
-}
 
 async function resolveAssetUrl(localUrl: string, remoteUrl: string): Promise<string> {
   try {
@@ -480,9 +468,7 @@ async function boot() {
     setBootStep(3, "done", "ONLINE");
     setBootProgress(100, "READY");
 
-    const bootScreen = $("boot-screen");
-    bootScreen.classList.add("boot-exit");
-    window.setTimeout(() => bootScreen.classList.add("boot-hidden"), 280);
+    dismissBootScreen();
     document.body.dataset.ready = "true";
   } catch (err) {
     console.error("[DiffusionUI] Boot failed:", err);

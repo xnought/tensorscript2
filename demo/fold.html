@@ -11,6 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
       rel="stylesheet"
     />
+    <link rel="stylesheet" href="./boot.css" />
     <style>
       :root {
         --bg: #020403;
@@ -56,80 +57,6 @@
         gap: 10px;
         min-height: 100vh;
       }
-
-      /* ── Boot Overlay ── */
-      #boot-screen {
-        position: fixed;
-        inset: 0;
-        z-index: 10000;
-        background-color: var(--bg);
-        background-image:
-          linear-gradient(to right, rgba(23, 51, 30, 0.24) 1px, transparent 1px),
-          linear-gradient(to bottom, rgba(23, 51, 30, 0.24) 1px, transparent 1px);
-        background-size: 24px 24px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 20px;
-        opacity: 1;
-        transition: opacity 260ms ease, transform 260ms ease;
-      }
-      #boot-screen.boot-exit { opacity: 0; transform: scale(1.015); pointer-events: none; }
-      #boot-screen.boot-hidden { display: none; }
-
-      .boot-frame {
-        width: 100%;
-        max-width: 580px;
-        background: var(--bg-panel);
-        border: 1px solid var(--border-strong);
-      }
-      .boot-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 12px 14px;
-        background: var(--bg-inset);
-        border-bottom: 1px solid var(--border);
-      }
-      .boot-brand { display: flex; align-items: center; gap: 12px; }
-      .boot-logo { width: 38px; height: 38px; display: block; }
-      .boot-title {
-        font-family: "VT323", monospace;
-        font-size: 28px;
-        line-height: 1;
-        color: var(--green);
-        letter-spacing: 0.04em;
-      }
-      .boot-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
-      .boot-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
-      .boot-step {
-        display: grid;
-        grid-template-columns: 28px 1fr auto;
-        align-items: center;
-        gap: 10px;
-        padding: 7px 10px;
-        background: var(--bg-inset);
-        border: 1px solid var(--border);
-        font-size: 11px;
-        color: var(--text-dim);
-      }
-      .boot-step.active { border-color: var(--border-strong); color: var(--text); }
-      .boot-step.done { color: var(--green); }
-      .boot-step.error { border-color: var(--err); color: var(--err); }
-      .boot-bar-wrap {
-        height: 8px;
-        background: var(--bg-inset);
-        border: 1px solid var(--border);
-        margin-top: 4px;
-        overflow: hidden;
-      }
-      .boot-bar-fill {
-        height: 100%;
-        width: 0%;
-        background: var(--green);
-        transition: width 120ms linear;
-      }
-      .boot-status { font-size: 11px; color: var(--text-dim); display: flex; justify-content: space-between; }
 
       /* ── Topbar ── */
       .topbar {
@@ -479,7 +406,7 @@
     <link rel="stylesheet" href="./wgsl.css" />
   </head>
   <body>
-    <div id="boot-screen">
+    <div id="boot-screen" role="status" aria-live="polite">
       <div class="boot-frame">
         <div class="boot-head">
           <div class="boot-brand">
@@ -489,7 +416,7 @@
               <div class="boot-sub">SIMPLEFOLD-100M ALL-ATOM PROTEIN FOLDING ON WEBGPU</div>
             </div>
           </div>
-          <div id="boot-pct" style="font-family: VT323, monospace; font-size: 26px; color: var(--green)">0%</div>
+          <div id="boot-pct">0%</div>
         </div>
         <div class="boot-body">
           <div class="boot-step active" id="bstep-0"><span>01</span><span>WEBGPU ADAPTER, SUBGROUPS &amp; TIMESTAMPS</span><span id="bstat-0">INIT</span></div>

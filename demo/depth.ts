@@ -1,3 +1,4 @@
+import { dismissBootScreen, setBootProgress, setBootStep, showBootScreen } from "./boot.js";
 import { highlightWGSL } from "./wgsl.js";
 import { initWebGPU } from "../src/runtime/device.js";
 import { createDepth, type DepthEngine, type Mode } from "../src/depth/engine.js";
@@ -15,14 +16,14 @@ function status(s: string) {
   notice.hidden = !s.startsWith("SOURCE UNAVAILABLE") && !s.startsWith("WAITING");
   notice.textContent = notice.hidden ? "" : s;
 }
-const progress = $<HTMLProgressElement>("progress");
-const loading = (s: string) => ($("loading").textContent = s);
+let building = true;
 const params = new URLSearchParams(location.search);
 const compiler = { vanilla: params.get("vanilla") === "1", autotune: params.get("beam") === "1" };
 const MODEL =
   "https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf/resolve/5426e4f0f36572d16453bbda7a8389317b1bef99/model.safetensors";
 async function download() {
-  loading("Loading Depth Anything V2 Small · 99 MB");
+  setBootStep(1, "active", "STREAM");
+  setBootProgress(6, "OPENING MODEL CHECKPOINT...");
   const r = await fetch(params.has("local") ? "/models/depth/model.safetensors" : MODEL);
   if (!r.ok || !r.body) throw Error("Model download failed: " + r.status);
   const bytes = new Uint8Array(99173660),
@@ -33,9 +34,11 @@ async function download() {
     if (done) break;
     bytes.set(value, offset);
     offset += value.length;
-    progress.value = (offset / bytes.length) * 90;
+    const fraction = offset / bytes.length;
+    setBootProgress(6 + fraction * 74, `STREAMING WEIGHTS · ${(offset / 1e6).toFixed(1)} / ${(bytes.length / 1e6).toFixed(1)} MB`);
   }
   if (offset !== bytes.length) throw Error("Incomplete checkpoint. Reload to retry.");
+  setBootStep(1, "done", `${(bytes.length / 1e6).toFixed(1)} MB`);
   return bytes;
 }
 let shutdown = () => {};
@@ -43,9 +46,10 @@ function fatal(e: unknown) {
   shutdown();
   console.error(e);
   document.body.dataset.error = "true";
-  $("boot").hidden = false;
-  loading(String(e));
-  progress.hidden = true;
+  showBootScreen();
+  const active = document.querySelector(".boot-step.active");
+  setBootStep(active ? Number(active.id.split("-")[1]) : 3, "error", "FAIL");
+  $("boot-msg").textContent = String(e);
 }
 async function boot() {
   const ctx = await initWebGPU();
@@ -54,6 +58,8 @@ async function boot() {
   void device.lost.then((info) => {
     if (info.reason !== "destroyed") fatal("GPU lost. Reload to restart. " + info.message);
   });
+  const features = [ctx.hasSubgroups && "SG", ctx.hasTimestampQuery && "TS"].filter(Boolean);
+  setBootStep(0, "done", features.join("+") || "READY");
   const bytes = await download();
   const sample = new Image();
   sample.src = "./datasets/train/img_00.jpg";
@@ -106,9 +112,11 @@ async function boot() {
     redraw(true);
   }
   async function build() {
-    $("boot").hidden = false;
-    loading("Compiling WebGPU kernels…");
-    progress.value = 94;
+    building = true;
+    showBootScreen();
+    setBootStep(2, "active", compiler.autotune ? "TUNE" : "BUILD");
+    setBootStep(3, "wait", "WAIT");
+    setBootProgress(82, compiler.autotune ? "BENCHMARKING KERNELS ON THIS GPU..." : "COMPILING WEBGPU KERNELS...");
     if (view) {
       await device.queue.onSubmittedWorkDone();
       view.dispose();
@@ -116,7 +124,6 @@ async function boot() {
       ctx.executor.clearCache();
     }
     device.pushErrorScope("validation");
-    if (compiler.autotune) loading("Benchmarking TensorScript kernels on this GPU…");
     engine = await createDepth(ctx, bytes, mode.value as Mode, false, compiler);
     view = createView(device, engine, canvases);
     const err = await device.popErrorScope();
@@ -137,8 +144,9 @@ async function boot() {
       ),
     );
     showShader();
-    loading("Warming up the model…");
-    progress.value = 98;
+    setBootStep(2, "done", `${steps.length} DISPATCHES`);
+    setBootStep(3, "active", "WARMUP");
+    setBootProgress(94, `RUNNING FIRST PREDICTION · ${width} × ${height}`);
     // Pay cold shader costs behind the loading screen, including the render pipelines.
     view.feed(source, !!stream, 0);
     await engine.run();
@@ -283,7 +291,7 @@ async function boot() {
       status(source === video ? "LIVE · RELATIVE DEPTH" : "STILL · START CAMERA OR OPEN A FILE");
     } catch (e) {
       if (closed) return;
-      if (!view || !$("boot").hidden) throw e;
+      if (!view || building) throw e;
       stop();
       await frame();
       sourceError(e);
@@ -297,7 +305,12 @@ async function boot() {
       button("sample").click();
       return;
     }
-    $("boot").hidden = true;
+    if (building) {
+      building = false;
+      setBootStep(3, "done", "ONLINE");
+      setBootProgress(100, "READY");
+      dismissBootScreen();
+    }
     document.body.dataset.ready = "true";
   }
   const switchSource = (fn: () => Promise<void>) => {

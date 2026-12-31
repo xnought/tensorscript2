@@ -1,3 +1,5 @@
+import { dismissBootScreen, setBootProgress, setBootStep } from "./boot.js";
+import { RangeProgress } from "./fold-progress.js";
 import { highlightWGSL } from "./wgsl.js";
 import { FoldEngine, type FoldKernelEntry, type FoldStage } from "../src/fold/engine.js";
 import { EsmEngine } from "../src/fold/esm.js";
@@ -109,18 +111,6 @@ let cancelFold = false;
 // Boot helpers
 // ---------------------------------------------------------------------------------------------
 
-function setBootStep(idx: number, state: "active" | "done" | "error", label: string): void {
-  $(`bstep-${idx}`).className = `boot-step ${state}`;
-  $(`bstat-${idx}`).textContent = label;
-}
-
-function setBootProgress(pct: number, msg: string): void {
-  const c = Math.max(0, Math.min(100, pct));
-  $("boot-bar").style.width = `${c}%`;
-  $("boot-pct").textContent = `${Math.round(c)}%`;
-  $("boot-msg").textContent = msg;
-}
-
 function setStatus(msg: string, isError = false): void {
   const el = $("status");
   el.textContent = msg;
@@ -146,7 +136,7 @@ async function openWeights(w: WeightFile): Promise<GgufSource> {
  * to six at a time (much faster than one long request on a high-latency link), and every
  * completed request is reported so the UI can show bytes, speed and ETA.
  */
-function chunkedSource(src: GgufSource, onBytes: (bytes: number) => void): GgufSource {
+function chunkedSource(src: GgufSource, onBytes: (offset: number, length: number) => void): GgufSource {
   const CHUNK = 8 * 1024 * 1024;
   const MAX_PARALLEL = 6;
   let active = 0;
@@ -168,7 +158,8 @@ function chunkedSource(src: GgufSource, onBytes: (bytes: number) => void): GgufS
     await acquire();
     try {
       const bytes = await src.readRange(offset, length);
-      onBytes(length);
+      if (bytes.byteLength !== length) throw Error("Unexpected ESM2 range response length");
+      onBytes(offset, length);
       return bytes;
     } finally {
       release();
@@ -1035,16 +1026,19 @@ async function loadEsm(onProgress: (pct: number, msg: string) => void): Promise<
     const raw = await openWeights(ESM_FILE);
     const totalMb = raw.byteLength / 1048576;
     const t0 = performance.now();
-    let done = 0;
-    const src = chunkedSource(raw, (bytes) => {
-      done += bytes;
+    const progress = new RangeProgress(raw.byteLength);
+    const src = chunkedSource(raw, (offset, length) => {
+      if (!esmLoading) return;
+      const done = progress.add(offset, length);
       const mb = done / 1048576;
       const rate = mb / Math.max(0.001, (performance.now() - t0) / 1000);
       const eta = Math.max(0, (totalMb - mb) / Math.max(rate, 0.01));
-      const etaText = eta >= 90 ? `${Math.round(eta / 60)} MIN` : `${Math.round(eta)} S`;
+      const etaText = eta >= 90 ? `${Math.round(eta / 60)} MIN` : `${Math.ceil(eta)} S`;
       onProgress(
         (done / raw.byteLength) * 100,
-        `STREAMING ESM2-3B: ${mb.toFixed(0)} / ${totalMb.toFixed(0)} MB · ${rate.toFixed(0)} MB/S · ${etaText} LEFT`,
+        done >= raw.byteLength * 0.999
+          ? "FINALIZING ESM2-3B WEIGHTS..."
+          : `STREAMING ESM2-3B: ${mb.toFixed(0)} / ${totalMb.toFixed(0)} MiB · ${rate.toFixed(0)} MiB/S · ${etaText} LEFT`,
       );
     });
     esm = await EsmEngine.load(src, ctx);
@@ -1076,7 +1070,7 @@ async function boot(): Promise<void> {
     setBootStep(1, "active", "STREAM");
     setBootProgress(8, "OPENING SIMPLEFOLD-100M CHECKPOINT...");
     const src = await openWeights(FOLD_FILE);
-    engine = await FoldEngine.load(src, ctx, (pct, msg) => setBootProgress(6 + pct * 0.2, msg));
+    engine = await FoldEngine.load(src, ctx, (pct, msg) => setBootProgress(8 + pct * 0.18, msg));
     setBootStep(1, "done", `${(engine.vramBytes / 1048576).toFixed(0)} MiB`);
 
     setBootProgress(28, "LOADING RESIDUE CONFORMERS & PRESET PROTEINS...");
@@ -1142,9 +1136,7 @@ async function boot(): Promise<void> {
     setBootStep(3, "done", "ONLINE");
     setBootProgress(100, "READY");
 
-    const bootScreen = $("boot-screen");
-    bootScreen.classList.add("boot-exit");
-    window.setTimeout(() => bootScreen.classList.add("boot-hidden"), 280);
+    dismissBootScreen();
     if (params.get("bench") === "1") {
       // Holds the fold lock: the engine must not be re-bound by the UI while it is being timed.
       isFolding = true;

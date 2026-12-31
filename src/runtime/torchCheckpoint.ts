@@ -104,10 +104,16 @@ async function readZipDirectory(source: GgufSource): Promise<Map<string, ZipEntr
   return entries;
 }
 
-/** Read `length` bytes starting `skip` bytes into a stored entry, resolving its local header in the same request. */
+/** Read `length` bytes starting `skip` bytes into a stored entry, fetching the local header separately for offset views. */
 async function readEntry(source: GgufSource, entry: ZipEntry, skip: number, length: number): Promise<Uint8Array> {
-  const guess = LOCAL_HEADER_BYTES + LOCAL_HEADER_SLACK;
-  const want = Math.min(source.byteLength - entry.headerOffset, guess + skip + length);
+  if (skip < 0 || length < 0 || skip + length > entry.size) {
+    throw new Error(`[torch] tensor outside storage ${entry.name}`);
+  }
+  // A view can start hundreds of MiB into a storage. Read only its header
+  // and requested slice, never the bytes between the two.
+  const want = skip > 0
+    ? LOCAL_HEADER_BYTES
+    : Math.min(source.byteLength - entry.headerOffset, LOCAL_HEADER_BYTES + LOCAL_HEADER_SLACK + length);
   const head = await source.readRange(entry.headerOffset, want);
   const hv = view(head);
   if (hv.getUint32(0, true) !== SIG_LOCAL) throw new Error(`[torch] corrupt zip local header for ${entry.name}`);
@@ -282,6 +288,8 @@ function unpickle(bytes: Uint8Array): unknown {
 export interface TorchCheckpointOptions {
   /** Prefixes removed from tensor names, first match wins (e.g. `encoder.sentence_encoder.`). */
   readonly stripPrefixes?: readonly string[];
+  /** Reuse the most recent storage for sequential views, up to this many bytes. */
+  readonly maxCachedStorageBytes?: number;
 }
 
 /** The state dict inside a checkpoint: the root itself, or its `model` / `state_dict` entry. */
@@ -323,13 +331,30 @@ export async function parseTorchCheckpointFromSource(
     tensors.set(name, { name, dtype: value.storage.dtype, shape: value.shape, dataOffset: entry.headerOffset, byteLength });
     located.set(name, { entry, skip });
   }
+  // FSDP checkpoints pack a layer into one storage. Share the in-flight
+  // request between parallel readers, retaining at most one layer.
+  let cached: { entry: ZipEntry; bytes: Promise<Uint8Array> } | undefined;
   return {
     tensors,
     dataStart: 0,
     source,
-    read: (info) => {
-      const at = located.get(info.name)!;
-      return readEntry(source, at.entry, at.skip, info.byteLength);
+    read: async (info) => {
+      const { entry, skip } = located.get(info.name)!;
+      if (skip + info.byteLength > entry.size) throw new Error(`[torch] tensor outside storage ${entry.name}`);
+      if (entry.size > (options.maxCachedStorageBytes ?? 0) || info.byteLength === entry.size) {
+        return readEntry(source, entry, skip, info.byteLength);
+      }
+      if (cached?.entry !== entry) {
+        cached = { entry, bytes: readEntry(source, entry, 0, entry.size) };
+      }
+      const request = cached;
+      try {
+        const bytes = await request.bytes;
+        return bytes.subarray(skip, skip + info.byteLength);
+      } catch (err) {
+        if (cached === request) cached = undefined;
+        throw err;
+      }
     },
   };
 }

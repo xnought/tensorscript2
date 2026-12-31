@@ -9,10 +9,19 @@
       href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
       rel="stylesheet"
     />
+    <link rel="stylesheet" href="./boot.css" />
     <style>
       :root {
         color-scheme: dark;
         --dim: #90b799;
+        --bg: #020403;
+        --bg-panel: var(--panel);
+        --bg-inset: #030705;
+        --border: #17331e;
+        --border-strong: #275833;
+        --text: #c7ecd0;
+        --text-dim: #6f9e79;
+        --err: #ff6b6b;
         --green: #7ee787;
         --line: #21472d;
         --panel: #050a07;
@@ -306,26 +315,6 @@
       #kernel {
         max-width: 100%;
       }
-      #boot {
-        position: fixed;
-        inset: 0;
-        background: #020403f5;
-        display: grid;
-        place-items: center;
-        z-index: 2;
-      }
-      #boot[hidden] {
-        display: none;
-      }
-      #boot section {
-        width: min(90vw, 460px);
-        padding: 24px;
-      }
-      progress {
-        width: 100%;
-        height: 8px;
-        accent-color: var(--green);
-      }
       @media (max-width: 950px) {
         .views,
         .stats {
@@ -403,13 +392,32 @@
     <link rel="stylesheet" href="./wgsl.css" />
   </head>
   <body>
-    <div id="boot">
-      <section>
-        <h1>TENSORSCRIPT_V2 // DEPTH</h1>
-        <p id="loading">Initializing WebGPU…</p>
-        <progress id="progress" max="100"></progress>
-      </section>
+    <div id="boot-screen" role="status" aria-live="polite">
+      <div class="boot-frame">
+        <div class="boot-head">
+          <div class="boot-brand">
+            <img class="boot-logo" src="./logo.svg" alt="TensorScript v2" />
+            <div>
+              <div class="boot-title">TENSORSCRIPT_V2 // DEPTH</div>
+              <div class="boot-sub">DEPTH ANYTHING V2 SMALL · DINOv2 ViT-S/14 + DPT</div>
+            </div>
+          </div>
+          <div id="boot-pct">0%</div>
+        </div>
+        <div class="boot-body">
+          <div class="boot-step active" id="bstep-0"><span>01</span><span>WEBGPU ADAPTER, SUBGROUPS &amp; TIMESTAMPS</span><span id="bstat-0">INIT</span></div>
+          <div class="boot-step" id="bstep-1"><span>02</span><span>STREAM DEPTH ANYTHING V2 SMALL</span><span id="bstat-1">WAIT</span></div>
+          <div class="boot-step" id="bstep-2"><span>03</span><span>COMPILE TENSORSCRIPT KERNELS</span><span id="bstat-2">WAIT</span></div>
+          <div class="boot-step" id="bstep-3"><span>04</span><span>FIRST DEPTH MAP &amp; 3D POINT CLOUD</span><span id="bstat-3">WAIT</span></div>
+          <div class="boot-bar-wrap"><div class="boot-bar-fill" id="boot-bar"></div></div>
+          <div class="boot-status">
+            <span id="boot-msg">INITIALIZING WEBGPU DEVICE...</span>
+            <span>24.8M PARAMETERS</span>
+          </div>
+        </div>
+      </div>
     </div>
+
     <main>
       <header>
         <div class="row">

@@ -1,3 +1,4 @@
+import { dismissBootScreen, setBootProgress, setBootStep, showBootScreen } from "./boot.js";
 /**
  * TensorScript v2 — WebGPU MoE Mission Control Chat App.
  * Runs IBM Granite-3.1-1B-A400M (32-expert Top-8 MoE, Q4_0, ~0.8 GiB VRAM)
@@ -37,10 +38,6 @@ const MODELS: Record<ModelId, ModelSpec> = {
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
-const bootScreen = $<HTMLDivElement>("boot-screen");
-const bootBar = $<HTMLDivElement>("boot-bar");
-const bootPct = $<HTMLDivElement>("boot-pct");
-const bootMsg = $<HTMLSpanElement>("boot-msg");
 const bootModelTag = $<HTMLSpanElement>("boot-model-tag");
 
 const modelSelect = $<HTMLSelectElement>("model-select");
@@ -116,20 +113,6 @@ function setLeds(leds: HTMLDivElement[], frac: number): void {
   for (let i = 0; i < leds.length; i++) {
     leds[i]!.classList.toggle("on", i < lit);
   }
-}
-
-function setBootStep(idx: number, state: "wait" | "active" | "done" | "error", text: string): void {
-  const row = $<HTMLDivElement>(`bstep-${idx}`);
-  const stat = $<HTMLSpanElement>(`bstat-${idx}`);
-  row.className = `boot-step ${state === "wait" ? "" : state}`;
-  stat.textContent = text;
-}
-
-function setBootProgress(pct: number, msg: string): void {
-  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-  bootBar.style.width = `${clamped}%`;
-  bootPct.textContent = `${clamped}%`;
-  bootMsg.textContent = msg;
 }
 
 function renderMoeGrid(numExperts: number, active?: readonly number[]): void {
@@ -265,7 +248,7 @@ async function loadModel(modelId: ModelId): Promise<void> {
   }
   const spec = MODELS[modelId];
   bootModelTag.textContent = spec.label;
-  bootScreen.classList.remove("boot-hidden", "boot-exit");
+  showBootScreen();
   for (let i = 0; i < 4; i++) setBootStep(i, "wait", "WAIT");
 
   try {
@@ -318,8 +301,7 @@ async function loadModel(modelId: ModelId): Promise<void> {
       `Loaded ${c.name} (${c.arch}, ${c.numLayers} layers, ${c.numExperts} experts top-${c.topK}, ${vramGiB} GiB VRAM, ${engine.dispatchesPerToken} dispatches/token). Running 100% locally on WebGPU.`,
     );
 
-    bootScreen.classList.add("boot-exit");
-    setTimeout(() => bootScreen.classList.add("boot-hidden"), 280);
+    dismissBootScreen();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setBootProgress(100, `ERROR: ${msg}`);

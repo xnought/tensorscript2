@@ -47,6 +47,7 @@ import { createMemoryGgufSource, f16ToF32, f32ToF16 } from "../src/llm/gguf.js";
 import type { ManagedBuffer } from "../src/runtime/bufferPool.js";
 import { initWebGPU, type RuntimeContext } from "../src/runtime/device.js";
 import { grid1DWrap } from "../src/runtime/executor.js";
+import { RangeProgress } from "../demo/fold-progress.js";
 import { parseWeightsFromSource } from "../src/runtime/torchCheckpoint.js";
 
 const table = JSON.parse(readFileSync(resolve(__dirname, "../demo/public/fold/residues.json"), "utf8")) as ResidueTable;
@@ -93,6 +94,41 @@ describe("original checkpoint loading", () => {
     // A view into a larger storage: the storage offset must be honoured
     expect(await read("shared_tail")).toEqual([8, 9, 10, 11]);
     expect(file.tensors.get("step")!.dtype).toBe("I64");
+  });
+
+  it("counts only unique bytes for parallel, overlapping checkpoint reads above 4 GiB", () => {
+    const gib = 2 ** 30;
+    const progress = new RangeProgress(5 * gib);
+    expect(progress.add(4 * gib, gib)).toBe(gib);
+    expect(progress.add(4 * gib, gib)).toBe(gib);
+    expect(progress.add(0, gib)).toBe(2 * gib);
+    expect(progress.add(2 * gib, gib)).toBe(3 * gib);
+    expect(progress.add(gib - 32, 3 * gib + 64)).toBe(5 * gib);
+    expect(progress.add(16, 50)).toBe(5 * gib);
+    expect(() => progress.add(5 * gib, 1)).toThrow();
+  });
+
+  it("shares concurrent storage reads and fetches only the slice for uncached views", async () => {
+    const bytes = new Uint8Array(readFileSync(resolve(__dirname, "fixtures/tiny_checkpoint.pt")));
+    const source = createMemoryGgufSource(bytes);
+    const lengths: number[] = [];
+    const tracked = {
+      byteLength: bytes.length,
+      readRange(offset: number, length: number) {
+        lengths.push(length);
+        return source.readRange(offset, length);
+      },
+    };
+    for (const maxCachedStorageBytes of [0, 1024]) {
+      const file = await parseWeightsFromSource(tracked, { maxCachedStorageBytes, stripPrefixes: ["encoder."] });
+      const info = file.tensors.get("shared_tail")!;
+      lengths.length = 0;
+      const read = () => readSafetensorBytes(file, info);
+      const outputs = await Promise.all([read(), read()]);
+      for (const result of outputs) expect([...decodeSafetensorF32(result, info)]).toEqual([8, 9, 10, 11]);
+      if (maxCachedStorageBytes) expect(lengths).toHaveLength(1);
+      else expect(lengths).toEqual([30, 30, info.byteLength, info.byteLength]);
+    }
   });
 
   it("rounds f32 to f16 to nearest-even with carry into the exponent", () => {

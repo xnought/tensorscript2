@@ -1,0 +1,93 @@
+#boot-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(to right, rgba(23, 51, 30, 0.24) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(23, 51, 30, 0.24) 1px, transparent 1px);
+  background-size: 24px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow: auto;
+  line-height: 1.4;
+  font-family: "Share Tech Mono", monospace;
+  opacity: 1;
+  transition: opacity 260ms ease, transform 260ms ease;
+}
+#boot-screen.boot-exit { opacity: 0; transform: scale(1.015); pointer-events: none; }
+#boot-screen.boot-hidden { display: none; }
+
+.boot-frame {
+  width: 100%;
+  max-width: 580px;
+  margin: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+}
+.boot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+}
+.boot-brand { min-width: 0; display: flex; align-items: center; gap: 12px; }
+.boot-logo { width: 38px; height: 38px; display: block; }
+.boot-title {
+  font-family: "VT323", monospace;
+  font-size: 28px;
+  line-height: 1;
+  color: var(--green);
+  letter-spacing: 0.04em;
+}
+.boot-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.boot-body { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.boot-step {
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.boot-step.active { border-color: var(--border-strong); color: var(--text); }
+.boot-step.done { color: var(--green); }
+.boot-step.error { border-color: var(--err); color: var(--err); }
+.boot-bar-wrap {
+  height: 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  margin-top: 4px;
+  overflow: hidden;
+}
+.boot-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--green);
+  transition: width 120ms linear;
+}
+.boot-status { font-size: 11px; color: var(--text-dim); display: flex; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; }
+
+#boot-pct { font: 26px "VT323", monospace; color: var(--green); }
+#boot-msg { overflow-wrap: anywhere; }
+@media (max-width: 540px) {
+  #boot-screen { padding: 10px; }
+  .boot-title { font-size: clamp(16px, 4.9vw, 24px); }
+  .boot-head, .boot-body { padding: 10px; }
+  .boot-sub { font-size: 10px; }
+  .boot-logo { width: 28px; height: 28px; }
+  .boot-brand { gap: 8px; }
+  .boot-step { grid-template-columns: 18px 1fr auto; gap: 6px; padding: 7px; }
+  #boot-pct { font-size: 22px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #boot-screen, .boot-bar-fill { transition: none; }
+}
