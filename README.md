@@ -123,13 +123,13 @@ Both models load on boot, so every sequence (presets included) is embedded and f
 
 ### WebGPU benchmarks
 
-**TensorFlow.js vs. the best TensorScript v2 program found for each workload.** An LLM optimized the programs offline, testing BEAM autotuning on the target GPU. We then ran a fresh comparison with one fixed TensorScript configuration per row.
+**[TensorFlow.js](https://github.com/tensorflow/tfjs) vs. the best TensorScript v2 program found for each workload.** An LLM optimized the programs offline, testing BEAM autotuning on the target GPU. We then ran a fresh comparison with one fixed TensorScript configuration per row.
 
 Median warm latency in **milliseconds** on an Apple M3 Max, Chromium 159. Lower is faster. Speedup is TF.js time divided by TensorScript time.
 
 #### Operations and MLP
 
-| Workload | TF.js | Best TensorScript v2 | Speedup |
+| Workload | [TF.js](https://github.com/tensorflow/tfjs) | Best TensorScript v2 | Speedup |
 |---|---:|---:|---:|
 | Elementwise chain · 1M, 4 ops | 0.465 | **0.365** | 1.27× |
 | Matmul · 512² | 0.400 | **0.365** | 1.10× |
@@ -140,7 +140,7 @@ Median warm latency in **milliseconds** on an Apple M3 Max, Chromium 159. Lower 
 
 #### Transformer blocks
 
-| Workload | TF.js | Best TensorScript v2 | Speedup |
+| Workload | [TF.js](https://github.com/tensorflow/tfjs) | Best TensorScript v2 | Speedup |
 |---|---:|---:|---:|
 | Residual + LayerNorm · 1024×512 | 0.525 | **0.305** | 1.72× |
 | Attention · 8 heads × 256 tokens × 64 | 0.510 | **0.350** | 1.46× |
