@@ -19,6 +19,8 @@ type BufferSource =
   | { kind: "captured"; bufferId: number };
 
 interface CompiledStep {
+  /** Borrow storage from a temporary whose last use precedes this dispatch. */
+  readonly reuseFrom?: number;
   readonly compiled: CompiledKernel;
   readonly estimate: KernelEstimate;
   readonly outBytes: number;
@@ -108,6 +110,7 @@ export function jit<
     const dummyTemps: ManagedBuffer[] = [];
 
     const steps: CompiledStep[] = [];
+    const reusable = new Map<number, number[]>();
     try {
       for (let i = 0; i < schedule.kernels.length; i++) {
         const plan = schedule.kernels[i]!;
@@ -141,15 +144,24 @@ export function jit<
           compiled = compileKernelWithOverrides(plan, ctx.hasSubgroups);
         }
 
+        const outBytes = numel(plan.root.shape) * 4;
         steps.push({
+          reuseFrom: reusable.get(outBytes)?.pop(),
           compiled,
           estimate,
-          outBytes: numel(plan.root.shape) * 4,
+          outBytes,
           outShape: plan.root.shape,
           outDtype: plan.root.dtype,
           inputSources,
           outputSlot: outSlotByUOp.get(plan.root.id) ?? -1,
         });
+        // Release only after allocating this output: a dispatch cannot alias
+        // a read-only input with its writable destination.
+        for (const idx of plan.freeAfter) {
+          const bytes = steps[idx]!.outBytes;
+          if (!reusable.has(bytes)) reusable.set(bytes, []);
+          reusable.get(bytes)!.push(idx);
+        }
       }
     } finally {
       for (const d of dummyTemps) ctx.bufferPool.release(d);
@@ -196,7 +208,11 @@ export function jit<
     try {
       for (let i = 0; i < plan.steps.length; i++) {
         const step = plan.steps[i]!;
-        const outBuf = ctx.bufferPool.acquireStorage(step.outBytes);
+        const from = step.reuseFrom;
+        const outBuf = from === undefined ? ctx.bufferPool.acquireStorage(step.outBytes) : stepOutBufs[from]!;
+        // Transfer ownership within this ordered batch without returning
+        // storage to the pool until submission (or failure).
+        if (from !== undefined) stepOutBufs[from] = undefined;
         stepOutBufs[i] = outBuf;
 
         const bufs: ManagedBuffer[] = new Array(step.inputSources.length + 1);
@@ -250,7 +266,7 @@ export function jit<
 
     // Release temporary buffers
     for (let i = 0; i < plan.steps.length; i++) {
-      if (plan.steps[i]!.outputSlot === -1) {
+      if (stepOutBufs[i] && plan.steps[i]!.outputSlot === -1) {
         ctx.bufferPool.release(stepOutBufs[i]!);
       }
     }

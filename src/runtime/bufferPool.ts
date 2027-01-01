@@ -47,7 +47,7 @@ export class BufferPool {
   private activeBytes = 0;
   private peakActiveBytes = 0;
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(private readonly device: GPUDevice, private readonly compactLargeBuffers = false) {}
 
   private key(usage: number, bucketBytes: number): string {
     return `${usage}:${bucketBytes}`;
@@ -55,7 +55,11 @@ export class BufferPool {
 
   acquire(byteLength: number, usage: number = storageUsage()): ManagedBuffer {
     const reqBytes = roundUp4(byteLength);
-    const bBytes = bucketSize(reqBytes);
+    // Large recurrent training shapes have stable sizes. Avoid rounding
+    // matrices and Adam moments up to the next power of two in that case.
+    const bBytes = this.compactLargeBuffers && reqBytes >= 1024 ** 2
+      ? Math.ceil(reqBytes / 256) * 256
+      : bucketSize(reqBytes);
     const k = this.key(usage, bBytes);
     const list = this.freeLists.get(k);
 

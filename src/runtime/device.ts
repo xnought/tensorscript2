@@ -21,6 +21,8 @@ export interface RuntimeContext {
 let defaultContext: RuntimeContext | null = null;
 
 export interface InitOptions {
+  /** Pool buffers ≥1 MiB in 256-byte increments for fixed-shape workloads. */
+  compactLargeBuffers?: boolean;
   /** Override max storage buffers per shader (useful to test WebGPU's portable minimum of 8). */
   maxStorageBuffersPerShader?: number;
   /** Opt-in to WebGPU timestamp-query feature. */
@@ -107,7 +109,7 @@ export async function initWebGPU(options: InitOptions = {}): Promise<RuntimeCont
     options.maxStorageBuffersPerShader ??
     Math.min(8, device.limits.maxStorageBuffersPerShaderStage);
 
-  const bufferPool = new BufferPool(device);
+  const bufferPool = new BufferPool(device, options.compactLargeBuffers);
   const executor = new Executor(device, hasTimestampQuery);
   const debug = new DebugTracker();
 
