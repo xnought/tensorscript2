@@ -79,6 +79,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(__dirname, "demo/index.html"),
+        flight: resolve(__dirname, "demo/flight.html"),
         kernels: resolve(__dirname, "demo/kernels.html"),
         chat: resolve(__dirname, "demo/chat.html"),
         diffusion: resolve(__dirname, "demo/diffusion.html"),

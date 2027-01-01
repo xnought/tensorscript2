@@ -12,7 +12,8 @@
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=granite">MoE Chat (Granite-3.1-1B)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/chat.html?model=olmoe">MoE Chat (OLMoE-1B-7B)</a></b> ·
   <b><a href="https://xnought.github.io/tensorscript2/depth.html">Webcam Depth</a></b> ·
-  <b><a href="https://xnought.github.io/tensorscript2/fold.html">Protein Folding</a></b>
+  <b><a href="https://xnought.github.io/tensorscript2/fold.html">Protein Folding</a></b> ·
+  <b><a href="https://xnought.github.io/tensorscript2/flight.html">Sky Pup RL</a></b>
 </p>
 
 ---
@@ -46,7 +47,9 @@
   </tr>
 </table>
 
-[Before and after profiles, quality checks, and reproduction commands for all five demos](benchmarks/live.md)
+[**Sky Pup · WebGPU reinforcement learning**](https://xnought.github.io/tensorscript2/flight.html) trains a small action transformer from scratch. Watch eight groups of 16 pups, inspect individual rewards and advantages, or race the policy. [Compare DAPO and GRPO](benchmarks/flight.md).
+
+[Profiles, quality checks, and reproduction commands for the other demos](benchmarks/live.md)
 
 ---
 

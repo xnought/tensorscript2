@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TensorScript v2 — Sky Pup · DAPO &amp; GRPO flight training</title>
+    <link rel="icon" href="./logo.svg" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=VT323&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./boot.css" />
+    <link rel="stylesheet" href="./wgsl.css" />
+    <link rel="stylesheet" href="./flight.css" />
+  </head>
+  <body>
+    <div id="boot-screen" role="status" aria-live="polite">
+      <div class="boot-frame">
+        <div class="boot-head">
+          <div class="boot-brand">
+            <img class="boot-logo" src="./logo.svg" alt="TensorScript v2" />
+            <div>
+              <div class="boot-title">TENSORSCRIPT_V2 // SKY PUP</div>
+              <div class="boot-sub">DYNAMIC SAMPLING · GROUP RELATIVE REWARDS</div>
+            </div>
+          </div>
+          <div id="boot-pct">0%</div>
+        </div>
+        <div class="boot-body">
+          <div class="boot-step active" id="bstep-0">
+            <span>01</span><span>WEBGPU ADAPTER, SUBGROUPS &amp; TIMESTAMPS</span
+            ><span id="bstat-0">INIT</span>
+          </div>
+          <div class="boot-step" id="bstep-1">
+            <span>02</span><span>INITIALIZE FLIGHT TRANSFORMER</span><span id="bstat-1">WAIT</span>
+          </div>
+          <div class="boot-step" id="bstep-2">
+            <span>03</span><span>COMPILE TENSORSCRIPT KERNELS</span><span id="bstat-2">WAIT</span>
+          </div>
+          <div class="boot-step" id="bstep-3">
+            <span>04</span><span>SAMPLE FLIGHTS &amp; UPDATE POLICY</span><span id="bstat-3">WAIT</span>
+          </div>
+          <div class="boot-bar-wrap"><div class="boot-bar-fill" id="boot-bar"></div></div>
+          <div class="boot-status">
+            <span id="boot-msg">INITIALIZING WEBGPU DEVICE...</span>
+            <span>5.27M PARAMETERS</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <main inert>
+      <header>
+        <div class="row">
+          <img src="./logo.svg" alt="" width="40" height="40" />
+          <div>
+            <h1>TENSORSCRIPT_V2 // SKY PUP</h1>
+            <p>
+              <span id="algorithm">DAPO</span> · <span id="size">5.27M</span> TRANSFORMER · TRAINING FROM
+              SCRATCH ON WEBGPU
+            </p>
+          </div>
+          <nav>
+            <a href="./index.html">3DGS TRAINER</a><a href="./chat.html">MOE CHAT</a>
+            <a href="./fold.html">FOLD</a><a href="./depth.html">DEPTH</a
+            ><a aria-current="page" href="./flight.html">SKY PUP</a>
+          </nav>
+        </div>
+        <div class="row tools">
+          <button id="pause">Ⅱ PAUSE</button>
+          <button id="step">STEP +1</button>
+          <button id="reset">RESET WEIGHTS</button>
+          <label
+            >MODEL
+            <select id="model" title="Changing models resets training">
+              <option value="large">5.27M</option>
+              <option value="tiny">19.7K</option>
+            </select></label
+          >
+          <label
+            >LOSS
+            <select id="method" title="Changing the objective resets training">
+              <option value="dapo">DAPO</option>
+              <option value="grpo">GRPO</option>
+            </select></label
+          >
+          <label
+            >TRAIN
+            <select id="pace">
+              <option value="1">1×</option>
+              <option value="4" selected>4×</option>
+              <option value="0">MAX</option>
+            </select></label
+          >
+          <label
+            >COURSE
+            <select id="course" title="Changing course resets training">
+              <option value="0" selected>PROGRESSIVE</option>
+              <option value="108">EASY</option>
+              <option value="84">STANDARD</option>
+              <option value="76">HARD</option>
+            </select></label
+          >
+          <span class="spacer"></span>
+          <span id="status" role="status">STARTING</span>
+          <button id="play">PLAY VS AI</button>
+        </div>
+      </header>
+      <div class="layout">
+        <section class="arena">
+          <div class="bar">
+            <button id="all" aria-pressed="true" title="Show the eight groups together">ALL 8</button
+            ><button id="single" aria-pressed="false">FOCUS</button> <span id="round"></span
+            ><span class="spacer"></span>
+            <select id="speed" aria-label="Replay speed" title="Replay speed">
+              <option value="1">1×</option>
+              <option selected value="2">2×</option>
+              <option value="4">4×</option>
+              <option value="8">8×</option>
+              <option value="16">16×</option>
+              <option value="32">32×</option>
+            </select>
+            <button id="boxes" aria-pressed="false" title="Show collision boxes">HITBOX</button>
+            <button id="ghosts" aria-pressed="true">GHOSTS</button>
+            <button id="replay">↻ REPLAY</button>
+          </div>
+          <div id="fleet" aria-label="Eight parallel groups"></div>
+          <div
+            id="stage"
+            hidden
+            tabindex="0"
+            role="button"
+            aria-label="Play against the model. Tap or press Space to flap."
+          >
+            <canvas id="game"></canvas><span id="finish" hidden></span>
+            <div id="overlay" hidden><strong id="message"></strong><span id="prompt"></span></div>
+          </div>
+          <div class="caption"><span id="caption"></span><span id="alive"></span></div>
+        </section>
+        <section id="cohort" class="cohort grid">
+          <div class="bar">
+            <button id="grid" aria-pressed="true">GRID</button
+            ><button id="list" aria-pressed="false">LIST</button
+            ><button
+              id="pin"
+              aria-pressed="false"
+              title="Keep the current group on screen while training continues"
+            >
+              PIN</button
+            ><span class="spacer"></span>
+            <select id="group" aria-label="Choose group"></select>
+          </div>
+          <div class="line labels">
+            <span>PUP</span><span>GATES</span><span>REWARD</span><span>ADVANTAGE</span>
+          </div>
+          <div id="legend"><span>FINAL REWARD</span><span>ADVANTAGE</span></div>
+          <div id="tiles"></div>
+          <div id="runs"></div>
+          <div class="caption"><span id="gmean"></span><span id="hint">SELECT A PUP TO FOLLOW</span></div>
+        </section>
+      </div>
+      <div class="stats">
+        <section>
+          <div class="bar">
+            <h2>MEAN REWARD</h2>
+            <b id="mean"></b><span class="spacer"></span><span id="iteration"></span>
+          </div>
+          <canvas
+            title="Click a point to replay its sampled flights"
+            class="plot"
+            id="chart"
+            width="720"
+            height="172"
+            aria-label="Mean training reward by batch"
+          ></canvas>
+          <div class="caption"><span>16 UNSEEN COURSES</span><strong id="eval"></strong></div>
+        </section>
+        <section>
+          <div class="bar">
+            <h2>FLAP PROBABILITY</h2>
+            <span class="spacer"></span><span>INITIAL → NOW</span>
+          </div>
+          <canvas
+            class="plot"
+            width="720"
+            height="172"
+            id="map"
+            aria-label="Probability of flapping at each height and velocity before and after training"
+          ></canvas>
+          <div class="caption"><span id="observation"></span><strong id="probs"></strong></div>
+        </section>
+        <section>
+          <div class="bar">
+            <h2>OUTPUT WEIGHTS</h2>
+            <span class="spacer"></span><span id="delta"></span>
+          </div>
+          <canvas
+            class="plot"
+            width="720"
+            height="172"
+            id="weights"
+            aria-label="Change from initial weights in the 512-value action head"
+          ></canvas>
+          <div class="caption">
+            <span class="negative">− ΔW</span><span id="entropy"></span><span class="positive">+ ΔW</span>
+          </div>
+        </section>
+      </div>
+      <div class="telemetry" id="perf"></div>
+      <details>
+        <summary>HOW TRAINING WORKS</summary>
+        <div class="notes">
+          <p>
+            <b>01 / SAMPLE</b>Each course starts 16 pups together. A transformer reads relative height,
+            velocity, distance and an action query. It predicts FLAP or GLIDE. The GPU scores all 1,512
+            possible prompts together. Each replay shows a snapshot while training continues. Choose a course
+            to inspect its pups or a pup to follow it. Click the reward curve to revisit the last 100 batches.
+          </p>
+          <p>
+            <b>02 / REWARD</b>Each safe tick earns 0.01. A gate earns another 1. A crash costs 1. Finishing
+            the course ends the flight safely. Advantage measures how many standard deviations a pup finished
+            above or below its group mean. Ties give no gradient. Grid tiles show final reward on the left and
+            advantage on the right. Choose LIST for gate counts.
+          </p>
+          <p>
+            <b>03 / TRAIN</b>GRPO averages over flights in eight groups. DAPO averages over actions, clips
+            ratios at 0.8 and 1.28, and replaces tied groups until eight qualify or 32 have been tried. Both
+            use two Adam steps. The reward plot uses the original eight groups. All 8 shows the useful groups
+            first. The group menu includes discarded ties. Evaluation uses greedy decisions on 16 unseen
+            courses with a cap of 100 gates. Progressive courses narrow and lengthen after sustained success.
+            Races narrow every five gates. Changing model, loss or course resets training.
+          </p>
+          <p>
+            <b>04 / INSPECT</b>Hover the maps to compare the same state before and after training. Left to
+            right goes from above the gap to below it. Top to bottom goes from rising to falling. Green shows
+            flap probability. The last panel shows how action weights changed. Peak memory counts active
+            TensorScript buffers. Update time excludes evaluation and display delay.
+          </p>
+        </div>
+      </details>
+      <details id="inspector">
+        <summary>COMPILED KERNELS / WGSL <span id="timing"></span></summary>
+        <div class="caption">
+          <select id="kernel" aria-label="Gradient kernel"></select
+          ><span id="kernel-info"></span>
+        </div>
+        <pre id="wgsl"></pre>
+      </details>
+      <output id="metrics" hidden></output>
+    </main>
+    <script type="module" src="./flight.ts"></script>
+  </body>
+</html>
