@@ -36,8 +36,10 @@ export function policy(x: Tensor, weights: Tensor[]) {
   const scores = x.matmul(keys).reshape([count, 4, HEADS, 1]).softmax(1);
   const v = x.matmul(values).reshape([count, 4, HEADS, width / HEADS]);
   const h = v.mul(scores).sum(1).reshape([count, width]);
-  const residual = h.matmul(expand).relu().matmul(project).add(h);
-  return residual.matmul(head).sub(1.2).clamp(-9, 9).sigmoid();
+  // The two actions need only one logit. Project the head once instead of
+  // projecting every hidden row back to model width before the same dot product.
+  const logits = h.matmul(expand).relu().matmul(project.matmul(head)).add(h.matmul(head));
+  return logits.sub(1.2).clamp(-9, 9).sigmoid();
 }
 
 export function surrogate(p: Tensor, old: Tensor, bins: Tensor[], method: Method) {
@@ -57,6 +59,13 @@ export function createTrainer(
   hidden = 128,
   seed = 42,
   method: Method = "dapo",
+  sampler?: (
+    policy: Float32Array,
+    seed: number,
+    gap: number,
+    method: Method,
+    ticks?: number,
+  ) => Promise<ReturnType<typeof collect>>,
 ) {
   const shapes = [
     [VOCAB, HEADS],
@@ -84,9 +93,9 @@ export function createTrainer(
       const loss = surrogate(policy(inputs, w), old, args.slice(0, 4), method);
       return grad(loss, w);
     }, ctx);
-  const compact = compileBackward(),
-    full = compileBackward();
-  let backward = compact;
+  // Keep one trace per row count so the inspector reports the measured shader.
+  const buckets = [768, 1024, STATES].map((rows) => ({ rows, program: compileBackward() }));
+  let backward = buckets[0]!.program;
   const adam = jit((weight: Tensor, m: Tensor, v: Tensor, g: Tensor, rate: Tensor) => {
     const first = m.mul(0.9).add(g.mul(0.1));
     const second = v.mul(0.999).add(g.square().mul(0.001));
@@ -112,14 +121,16 @@ export function createTrainer(
     profile = false,
     ticks?: number,
   ) {
-    const batch = collect(old, seed, gap, method, ticks);
+    const batch = sampler
+      ? await sampler(old, seed, gap, method, ticks)
+      : collect(old, seed, gap, method, ticks);
     // Only visited states with nonzero advantage can contribute gradients.
-    // Keep a single padded shape hot. Never drop a sample on a diverse batch.
+    // Bound the number of compiled shapes without dropping any states.
     const ids: number[] = [];
     for (let i = 0; i < STATES; i++) if (batch.mass.some((a) => a[i] !== 0)) ids.push(i);
     if (!ids.length) return { batch, next: old, times: undefined, used: 0 };
-    const rows = ids.length <= 768 ? 768 : STATES;
-    backward = rows === STATES ? full : compact;
+    const { rows, program } = buckets.find((b) => ids.length <= b.rows)!;
+    backward = program;
     const stride = 4 * VOCAB;
     let inputs = x;
     if (rows !== STATES) {
@@ -175,7 +186,7 @@ export function createTrainer(
     dispose() {
       x.dispose();
       state.flat().forEach((t) => t.dispose());
-      for (const fn of [forward, compact, full, adam]) fn.clearCache();
+      for (const fn of [forward, adam, ...buckets.map((b) => b.program)]) fn.clearCache();
     },
   };
 }

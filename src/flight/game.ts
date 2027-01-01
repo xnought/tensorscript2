@@ -14,16 +14,19 @@ export const STATES = 21 * 9 * 8;
 
 export function random(seed: number) {
   let s = seed >>> 0;
-  return () => {
+  const next = () => {
     s = (Math.imul(1664525, s) + 1013904223) >>> 0;
     return s / 4294967296;
   };
+  return Object.assign(next, { state: () => s });
 }
 
+export const MIN_CENTER = 90,
+  MAX_CENTER = 230;
 export function course(seed: number, count = 110) {
   const rand = random(seed);
   rand();
-  return Array.from({ length: count }, () => 90 + Math.floor(rand() * 141));
+  return Array.from({ length: count }, () => MIN_CENTER + Math.floor(rand() * (MAX_CENTER - MIN_CENTER + 1)));
 }
 
 export const start = () => ({ y: HEIGHT / 2, v: 3, tick: 0, score: 0, dead: false, hitAt: Infinity });
@@ -90,16 +93,17 @@ export function rollout(
   gap: number,
   sample?: () => number,
   ticks = HORIZON,
+  record = true,
 ) {
   const s = start();
-  const run: Run = { ids: [], moves: [], frames: [{ ...s }], reward: 0, advantage: 0 };
+  const run: Run = { ids: [], moves: [], frames: record ? [{ ...s }] : [], reward: 0, advantage: 0 };
   while (!s.dead && s.tick < ticks) {
     const id = stateId(s, gates);
     const flap = policy[id]! > (sample ? sample() : 0.5);
     run.ids.push(id);
     run.moves.push(flap);
     run.reward += advance(s, gates, flap, gap);
-    run.frames.push({ ...s });
+    if (record) run.frames.push({ ...s });
   }
   return run;
 }
@@ -111,35 +115,55 @@ export function normalizeGroup(runs: Run[]) {
   return mean;
 }
 
+export interface Group {
+  gates: number[];
+  seed: number;
+  runs: Run[];
+  reward: number;
+  useful: boolean;
+}
+
+// Workers return just the course and the exact RNG position before each
+// group. Materialize the original trajectories only when displayed.
+export function replayGroup(group: Group, policy: Float32Array, gap: number, ticks: number) {
+  const rng = random(group.seed);
+  const runs = Array.from({ length: GROUP_SIZE }, () => rollout(policy, group.gates, gap, rng, ticks));
+  normalizeGroup(runs);
+  return runs;
+}
+
 export function collect(
   policy: Float32Array,
   seed: number,
   gap: number,
   method: Method = "dapo",
   ticks = HORIZON,
+  target = GROUPS,
+  record = true,
 ) {
   const rng = random(seed);
   const maps = random(seed ^ 0x9e3779b9);
-  const groups: { gates: number[]; runs: Run[]; reward: number; useful: boolean }[] = [];
+  const groups: Group[] = [];
   let replaced = 0,
     tokens = 0,
     trainingTokens = 0,
     mean = 0,
     entropy = 0,
     useful = 0;
-  // Always measure the first eight courses, before filtering. Use the same
+  // Always measure the initial courses, before filtering. Use the same
   // frozen policy for replacements, bounded even when the policy is perfect.
-  const limit = method === "dapo" ? MAX_GROUPS : GROUPS;
-  while (useful < GROUPS && groups.length < limit) {
+  const limit = method === "dapo" ? 4 * target : target;
+  while (useful < target && groups.length < limit) {
     const gates = course(Math.imul(maps() * 2 ** 32, 0x85ebca6b), ticks / SPACING);
-    const runs = Array.from({ length: GROUP_SIZE }, () => rollout(policy, gates, gap, rng, ticks));
+    const position = rng.state();
+    const runs = Array.from({ length: GROUP_SIZE }, () => rollout(policy, gates, gap, rng, ticks, record));
     const reward = normalizeGroup(runs);
     const varied = runs.some((r) => r.advantage !== 0);
-    if (groups.length < GROUPS) mean += reward / GROUPS;
-    groups.push({ gates, runs, reward, useful: varied });
+    if (groups.length < target) mean += reward / target;
+    groups.push({ gates, seed: position, runs, reward, useful: varied });
     if (varied) {
       useful++;
-      if (groups.length > GROUPS) replaced++;
+      if (groups.length > target) replaced++;
     }
     for (const r of runs) {
       if (varied) trainingTokens += r.ids.length;
@@ -157,7 +181,7 @@ export function collect(
   for (const g of groups) {
     if (!g.useful) continue;
     for (const r of g.runs) {
-      const a = r.advantage / (method === "dapo" ? trainingTokens : GROUPS * GROUP_SIZE * r.ids.length);
+      const a = r.advantage / (method === "dapo" ? trainingTokens : target * GROUP_SIZE * r.ids.length);
       for (let t = 0; t < r.ids.length; t++) {
         const id = r.ids[t]!;
         const row = mass[(r.moves[t] ? 0 : 2) + (a < 0 ? 1 : 0)]!;
@@ -165,7 +189,8 @@ export function collect(
       }
     }
   }
-  // Training groups come first for the eight simultaneous replays. Keep
+  if (!record) for (const g of groups) g.runs = [];
+  // Training groups come first for simultaneous replays. Keep
   // the rejected courses accessible in the inspector, including all ties.
   if (method === "dapo") groups.sort((a, b) => Number(b.useful) - Number(a.useful));
   return {

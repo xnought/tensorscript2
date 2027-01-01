@@ -1,4 +1,15 @@
-import { GATE, HEIGHT, RADIUS, SPACING, STEP, raceGap, random, type Flight } from "../src/flight/game.js";
+import {
+  GROUP_SIZE,
+  GATE,
+  HEIGHT,
+  RADIUS,
+  SPACING,
+  STEP,
+  raceGap,
+  random,
+  type Run,
+  type Flight,
+} from "../src/flight/game.js";
 
 export const WIDTH = 576,
   FLOOR = 16,
@@ -229,16 +240,71 @@ export function createScene(canvas: HTMLCanvasElement) {
   layer.width = HEIGHT;
   layer.height = HEIGHT;
   const skyView = layer.getContext("2d")!;
+  // Render the wall at thumbnail resolution. Backgrounds and pillars are
+  // cached once, with no per-pup canvases or DOM writes in the frame loop.
+  const strip = document.createElement("canvas");
+  strip.width = bg.width;
+  strip.height = HEIGHT;
+  const backdrop = strip.getContext("2d")!;
+  backdrop.fillStyle = sky;
+  backdrop.fillRect(0, 0, strip.width, HEIGHT);
+  backdrop.drawImage(bg, 0, 0);
+  const top = document.createElement("canvas");
+  top.width = GATE;
+  top.height = HEIGHT;
+  const inv = top.getContext("2d")!;
+  inv.translate(0, HEIGHT);
+  inv.scale(1, -1);
+  inv.drawImage(pillar, 0, 0);
+  function wall(
+    ctx: Brush,
+    gates: number[],
+    gap: number,
+    tick: number,
+    runs: Run[],
+    lead: number,
+    beat: number,
+    boxes: boolean,
+  ) {
+    const offset = Math.floor(tick * STEP * 0.21) % (strip.width - 600);
+    ctx.drawImage(strip, offset, 0, 600, HEIGHT, 0, 0, 240, 128);
+    for (let i = Math.max(0, Math.floor(tick / SPACING) - 1); i < gates.length; i++) {
+      const x = Math.round((PLAYER + ((i + 1) * SPACING - tick) * STEP - GATE - RADIUS) * 0.4);
+      if (x >= 240) break;
+      if (x < -17) continue;
+      ctx.drawImage(top, x, Math.round((gates[i]! - gap / 2) * 0.4) - 128, 17, 128);
+      ctx.drawImage(pillar, x, Math.round((gates[i]! + gap / 2) * 0.4), 17, 128);
+    }
+    const frame = dogs[Math.floor((beat * 12) / Math.PI) % 24]!;
+    const at = Math.floor(tick);
+    let active = 0;
+    ctx.globalAlpha = 0.48;
+    for (let j = 1; j <= GROUP_SIZE; j++) {
+      const i = (lead + j) % GROUP_SIZE;
+      const r = runs[i]!;
+      if (tick >= r.frames.at(-1)!.hitAt) continue;
+      const a = r.frames[at]!,
+        b = r.frames[at + 1] ?? a;
+      const y = Math.round((a.y + (b.y - a.y) * (tick - at)) * 0.4);
+      if (i === lead) ctx.globalAlpha = 1;
+      ctx.drawImage(frame, 30, y - 11, 27, 22);
+      if (boxes) {
+        ctx.strokeStyle = "#ff285c";
+        ctx.strokeRect(43, y - 4, 8, 8);
+      }
+      active++;
+    }
+    ctx.globalAlpha = 1;
+    return active;
+  }
   function mini(
     gates: number[],
     gap: number,
     tick: number,
     flyers: Flyer[],
-    focus: number,
     beat: number,
     boxes: boolean,
-    view?: Brush,
-    tiles?: Brush[],
+    tiles: Brush[],
   ) {
     const offset = Math.floor(tick * STEP * 0.21) % bg.width;
     skyView.fillStyle = sky;
@@ -261,15 +327,7 @@ export function createScene(canvas: HTMLCanvasElement) {
       ctx.globalAlpha = 1;
       if (boxes) hitbox(ctx, f.y);
     };
-    if (view) {
-      view.drawImage(layer, 0, 0);
-      flyers.forEach((a, i) => {
-        if (i !== focus && a.live) paint(view, a, 0.44);
-      });
-      const best = flyers[focus]!;
-      paint(view, best, best.live ? 1 : 0.4);
-    }
-    tiles?.forEach((tile, i) => {
+    tiles.forEach((tile, i) => {
       const f = flyers[i]!;
       if (!f.live && tile.canvas.classList.contains("out")) return;
       tile.canvas.classList.toggle("out", !f.live);
@@ -363,5 +421,5 @@ export function createScene(canvas: HTMLCanvasElement) {
     paint(flyers[focus]!, true);
     digits(c, score);
   }
-  return { draw, mini };
+  return { draw, mini, wall };
 }

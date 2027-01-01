@@ -518,16 +518,10 @@ pre {
     gap: 5px 9px;
   }
 }
-#fleet:not([hidden]),
 .grid #tiles {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 5px;
-}
-#fleet {
-  aspect-ratio: 576 / 336;
-  grid-template-rows: repeat(2, minmax(0, 1fr));
-  padding: 5px;
 }
 #tiles,
 #legend,
@@ -565,8 +559,7 @@ pre {
   color: var(--gold);
   background: #282515;
 }
-#tiles button[aria-pressed="true"]::after,
-#fleet button[aria-pressed="true"]::after {
+#tiles button[aria-pressed="true"]::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -583,11 +576,7 @@ pre {
   height: calc(100% - 20px);
   image-rendering: pixelated;
 }
-#fleet canvas {
-  height: calc(100% - 24px);
-}
-#tiles button > span,
-#fleet button > span {
+#tiles button > span {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -597,10 +586,6 @@ pre {
   right: 0;
   height: 20px;
   padding: 0 5px;
-}
-#fleet button > span {
-  height: 24px;
-  padding: 0 8px;
 }
 #tiles small,
 #fleet small,
@@ -630,9 +615,6 @@ pre {
 }
 #tiles .out + small::after {
   content: " ×";
-}
-#fleet small {
-  font-size: 13px;
 }
 #fleet button.done small {
   background: #123c26;
@@ -687,9 +669,6 @@ pre {
   #tiles button {
     font-size: 12px;
   }
-  #fleet button > span {
-    padding: 0 3px;
-  }
   .arena .bar {
     flex-wrap: wrap;
     height: auto;
@@ -698,26 +677,8 @@ pre {
   }
 }
 @media (max-width: 570px) {
-  #fleet {
-    aspect-ratio: 1.38;
-    gap: 3px;
-    padding: 3px;
-  }
-  #fleet small,
-  #fleet button,
   #tiles button {
     font-size: 10px;
-  }
-  #fleet small {
-    padding: 1px 3px;
-    top: 2px;
-    left: 2px;
-  }
-  #fleet button > span {
-    height: 18px;
-  }
-  #fleet canvas {
-    height: calc(100% - 18px);
   }
   .arena .bar {
     font-size: 10px;
@@ -738,4 +699,107 @@ pre {
   #tiles button > span {
     padding: 0 3px;
   }
+}
+
+.layout.wall {
+  display: block;
+}
+.wall #cohort {
+  display: none;
+}
+.wall #fleet {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  grid-template-rows: repeat(8, minmax(0, 1fr));
+  height: clamp(480px, 64vh, 720px);
+  gap: 3px;
+  padding: 4px;
+}
+.wall #fleet canvas {
+  height: 100%;
+  width: 100%;
+}
+.wall #fleet small,
+.wall #fleet button > span {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 4px;
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: auto;
+  height: auto;
+  background: #061a23db;
+  color: white;
+}
+.wall #fleet button > span {
+  left: auto;
+  right: 1px;
+  bottom: auto;
+  color: var(--green);
+}
+.wall #fleet button.out > span {
+  color: var(--err);
+}
+.wall #fleet button:hover {
+  outline: 2px solid var(--gold);
+  z-index: 1;
+}
+#rate {
+  white-space: nowrap;
+}
+@media (max-width: 880px) {
+  .wall #fleet {
+    height: clamp(425px, 74vw, 595px);
+  }
+  .wall #fleet small,
+  .wall #fleet button > span {
+    font-size: 10px;
+    padding: 1px 2px;
+  }
+}
+@media (max-width: 620px) {
+  .wall #fleet {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: repeat(16, minmax(0, 1fr));
+    height: clamp(765px, 212vw, 1120px);
+  }
+  .wall #round {
+    width: auto;
+  }
+}
+#watch:enabled {
+  color: #20190c;
+  background: var(--gold);
+  border-color: var(--gold);
+  font-weight: bold;
+}
+#watch:enabled:hover {
+  background: #ffe7b0;
+}
+.layout.solo {
+  display: block;
+  max-width: 1000px;
+  margin-inline: auto;
+}
+.solo #cohort,
+.solo ~ .stats,
+.solo ~ .telemetry,
+.solo ~ details {
+  display: none;
+}
+.arena .bar {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 41px;
+  padding-block: 6px;
+}
+
+.watching .tools label,
+.watching .tools button:not(#pause),
+.watching .tools .spacer {
+  display: none;
+}
+.watching .tools {
+  justify-content: space-between;
 }

@@ -88,8 +88,8 @@
             >TRAIN
             <select id="pace">
               <option value="1">1×</option>
-              <option value="4" selected>4×</option>
-              <option value="0">MAX</option>
+              <option value="4">4×</option>
+              <option value="0" selected>MAX</option>
             </select></label
           >
           <label
@@ -106,17 +106,19 @@
           <button id="play">PLAY VS AI</button>
         </div>
       </header>
-      <div class="layout">
+      <div id="layout" class="layout wall">
         <section class="arena">
           <div class="bar">
-            <button id="all" aria-pressed="true" title="Show the eight groups together">ALL 8</button
+            <button id="all" aria-pressed="true" title="Follow the latest groups">ALL 64</button
+            ><button id="watch" disabled title="Unlock by clearing every reachable Standard gate">
+              WATCH BEST</button
             ><button id="single" aria-pressed="false">FOCUS</button> <span id="round"></span
-            ><span class="spacer"></span>
-            <select id="speed" aria-label="Replay speed" title="Replay speed">
+            ><span class="spacer"></span> <b id="rate"></b
+            ><select id="speed" aria-label="Replay speed" title="Replay speed">
               <option value="1">1×</option>
-              <option selected value="2">2×</option>
+              <option value="2">2×</option>
               <option value="4">4×</option>
-              <option value="8">8×</option>
+              <option selected value="8">8×</option>
               <option value="16">16×</option>
               <option value="32">32×</option>
             </select>
@@ -124,7 +126,7 @@
             <button id="ghosts" aria-pressed="true">GHOSTS</button>
             <button id="replay">↻ REPLAY</button>
           </div>
-          <div id="fleet" aria-label="Eight parallel groups"></div>
+          <div id="fleet" aria-label="64 parallel groups"></div>
           <div
             id="stage"
             hidden
@@ -213,8 +215,10 @@
           <p>
             <b>01 / SAMPLE</b>Each course starts 16 pups together. A transformer reads relative height,
             velocity, distance and an action query. It predicts FLAP or GLIDE. The GPU scores all 1,512
-            possible prompts together. Each replay shows a snapshot while training continues. Choose a course
-            to inspect its pups or a pup to follow it. Click the reward curve to revisit the last 100 batches.
+            possible prompts together. Four workers sample 64 groups in parallel. Each tile plays a real group
+            at high speed, then switches to the newest batch. The signed number is its mean reward. Flights
+            per second includes replacements. Choose a course to inspect its pups or a pup to follow it. Click
+            the reward curve to revisit the last 100 batches.
           </p>
           <p>
             <b>02 / REWARD</b>Each safe tick earns 0.01. A gate earns another 1. A crash costs 1. Finishing
@@ -223,12 +227,14 @@
             advantage on the right. Choose LIST for gate counts.
           </p>
           <p>
-            <b>03 / TRAIN</b>GRPO averages over flights in eight groups. DAPO averages over actions, clips
-            ratios at 0.8 and 1.28, and replaces tied groups until eight qualify or 32 have been tried. Both
-            use two Adam steps. The reward plot uses the original eight groups. All 8 shows the useful groups
-            first. The group menu includes discarded ties. Evaluation uses greedy decisions on 16 unseen
-            courses with a cap of 100 gates. Progressive courses narrow and lengthen after sustained success.
-            Races narrow every five gates. Changing model, loss or course resets training.
+            <b>03 / TRAIN</b>GRPO averages over flights in 64 groups. DAPO averages over actions, clips ratios
+            at 0.8 and 1.28, and replaces tied groups until each worker has 16 useful groups or has tried 64.
+            Both use two Adam steps. The reward plot uses the original 64 groups. All 64 shows the useful
+            groups first. The group menu includes discarded ties. Evaluation uses greedy decisions on 16
+            unseen courses with a cap of 100 gates. Progressive courses narrow and lengthen after sustained
+            success. Progressive pauses once a greedy policy clears every possible Standard course. Watch Best
+            runs that frozen policy alone on fresh gates. Train resumes on harder courses. Races narrow every
+            five gates. Changing model, loss or course resets training and keeps your best verified policy.
           </p>
           <p>
             <b>04 / INSPECT</b>Hover the maps to compare the same state before and after training. Left to

@@ -47,7 +47,7 @@
   </tr>
 </table>
 
-[**Sky Pup · WebGPU reinforcement learning**](https://xnought.github.io/tensorscript2/flight.html) trains a small action transformer from scratch. Watch eight groups of 16 pups, inspect individual rewards and advantages, or race the policy. [Compare DAPO and GRPO](benchmarks/flight.md).
+[**Sky Pup · WebGPU reinforcement learning**](https://xnought.github.io/tensorscript2/flight.html) trains a small action transformer from scratch. Watch 64 groups of 16 pups train in parallel, inspect individual rewards, or [watch the verified agent fly solo](https://xnought.github.io/tensorscript2/flight.html?watch=best). [Compare DAPO and GRPO](benchmarks/flight.md).
 
 [Profiles, quality checks, and reproduction commands for the other demos](benchmarks/live.md)
 
