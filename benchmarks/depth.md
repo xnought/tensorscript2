@@ -6,6 +6,14 @@ Run `pnpm dev` and open [depth.html](http://localhost:5173/depth.html) in a WebG
 
 **Inferno** maps near surfaces to yellow and far surfaces to dark purple. Grayscale uses white for near. The RGB preview, depth and cloud use the same centered crop. Drag the cloud to orbit it, scroll to zoom, and adjust relief to exaggerate depth. PLY exports colored points in relative units. The virtual camera uses an approximate field of view. Single-frame depth cannot recover occluded surfaces, so gaps appear when orbiting. This is unsuitable for physical distance measurements.
 
+## Video stability
+
+The [display filter](../demo/depth-stabilize.ts) aligns each prediction to running depth statistics. It favors the previous depth where the camera image is steady and responds faster to movement and large depth changes. A coherent change in brightness briefly reduces the influence of color on motion detection. Very slow, low-contrast movement can still lag. The RGB preview always shows the latest input.
+
+The point cloud and depth preview share the same filtered depth. PLY export uses the displayed points. Stills and the first frame after changing sources or resuming start with a fresh range. The model output and inference benchmarks are unchanged.
+
+Run `pnpm vitest run tests/depth_stabilize.test.ts` for GPU checks of depth jitter, exposure, movement, scene cuts and history reset. Use the camera replay below to include capture, stabilization and rendering in frame time.
+
 ## TensorScript compiler options
 
 The [model](../src/depth/engine.ts) builds [Tensor expressions](../src/nn/vision.ts) for the DINOv2 encoder and DPT decoder. The [compiler](../src/compiler/program.ts) can substitute [specialized implementations](../src/compiler/vision.ts) for selected blocks. These include packed FP16 weights with FP32 accumulation, attention, convolutions and bilinear resizing. The learned position table is resampled once on the CPU. Camera input and rendering use separate shaders.

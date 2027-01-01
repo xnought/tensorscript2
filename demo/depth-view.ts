@@ -1,3 +1,4 @@
+import { createStabilizer } from "./depth-stabilize.js";
 import type { DepthEngine } from "../src/depth/engine.js";
 
 // Only this pass accesses the camera texture. Keep the center crop identical
@@ -17,34 +18,6 @@ fn main(@builtin(global_invocation_id) id:vec3u){
  let norm=(color-vec3f(0.485,0.456,0.406))/vec3f(0.229,0.224,0.225);
  let off=(id.y*u32(config.x)+id.x)*3u;
  rgb[off]=norm.x;rgb[off+1u]=norm.y;rgb[off+2u]=norm.z;
-}`;
-
-// One group reduces the range without mapping any pixels back to JS.
-const normalize = `
-@group(0) @binding(0) var<storage,read> rgb:array<f32>;
-@group(0) @binding(1) var<storage,read> depth:array<f32>;
-@group(0) @binding(2) var<storage,read_write> points:array<vec4f>;
-@group(0) @binding(3) var<storage,read_write> bounds:vec2f;
-@group(0) @binding(4) var<uniform> config:vec4f;
-var<workgroup> ranges:array<vec2f,256>;
-@compute @workgroup_size(256)
-fn range(@builtin(local_invocation_index) j:u32){
- var p=vec2f(1e9);
- for(var i=j;i<u32(config.x*config.y);i+=256u){p=min(p,vec2f(depth[i],-depth[i]));}
- ranges[j]=p;workgroupBarrier();
- for(var s=128u;s>0u;s>>=1u){
- if(j<s){ranges[j]=min(ranges[j],ranges[j+s]);}
- workgroupBarrier();}
- if(j==0u){bounds=mix(ranges[0]*vec2f(1,-1),bounds,config.w);}
-}
-@compute @workgroup_size(256)
-fn stabilize(@builtin(global_invocation_id) id:vec3u){
- let i=id.x;if(i>=u32(config.x*config.y)){return;}
- let color=vec3f(rgb[3u*i],rgb[3u*i+1u],rgb[3u*i+2u])*vec3f(0.229,0.224,0.225)+vec3f(0.485,0.456,0.406);
- let z=clamp((depth[i]-bounds.x)/max(0.0001,bounds.y-bounds.x),0.0,1.0);
- let old=points[i];
- let keep=config.w*(1.0-smoothstep(0.015,0.12,abs(z-old.w)+length(color-old.rgb)*0.25));
- points[i]=vec4f(color,mix(z,old.w,keep));
 }`;
 
 // Shared by the displayed geometry and the PLY exporter.
@@ -101,17 +74,13 @@ export function createView(device: GPUDevice, model: DepthEngine, canvases: HTML
   const buffer = (size: number, usage = GPUBufferUsage.STORAGE) =>
     device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
   const points = buffer(w * h * 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
-    bounds = buffer(8),
     config = buffer(16, GPUBufferUsage.UNIFORM),
     settings = buffer(48, GPUBufferUsage.UNIFORM);
-  const compute = (code: string, entryPoint: string) =>
-    device.createComputePipeline({
-      layout: "auto",
-      compute: { module: device.createShaderModule({ code }), entryPoint },
-    });
-  const grab = compute(capture, "main"),
-    range = compute(normalize, "range"),
-    smooth = compute(normalize, "stabilize");
+  const grab = device.createComputePipeline({
+    layout: "auto",
+    compute: { module: device.createShaderModule({ code: capture }), entryPoint: "main" },
+  });
+  const stabilizer = createStabilizer(device, input.gpuBuffer, output.gpuBuffer, points, config);
   const sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
   function bind(p: GPUComputePipeline | GPURenderPipeline, resources: Record<number, GPUBindingResource>) {
     return device.createBindGroup({
@@ -119,9 +88,6 @@ export function createView(device: GPUDevice, model: DepthEngine, canvases: HTML
       entries: Object.entries(resources).map(([b, resource]) => ({ binding: Number(b), resource })),
     });
   }
-  const common = { 1: { buffer: output.gpuBuffer }, 3: { buffer: bounds }, 4: { buffer: config } };
-  const rangeGroup = bind(range, common),
-    smoothGroup = bind(smooth, { ...common, 0: { buffer: input.gpuBuffer }, 2: { buffer: points } });
   const module = device.createShaderModule({ code: render });
   function pipeline(cloud: boolean) {
     const p = device.createRenderPipeline({
@@ -138,7 +104,7 @@ export function createView(device: GPUDevice, model: DepthEngine, canvases: HTML
   const panel = pipeline(false),
     cloud = pipeline(true);
   let tex: GPUTexture | undefined, group: GPUBindGroup, depth: GPUTexture | undefined;
-  function feed(source: HTMLImageElement | HTMLVideoElement, mirror: boolean, history: number) {
+  function feed(source: HTMLImageElement | HTMLVideoElement, mirror: boolean, hasHistory: boolean) {
     const W = source instanceof HTMLVideoElement ? source.videoWidth : source.naturalWidth;
     const H = source instanceof HTMLVideoElement ? source.videoHeight : source.naturalHeight;
     if (!W || !H || Math.max(W, H) > device.limits.maxTextureDimension2D)
@@ -158,7 +124,7 @@ export function createView(device: GPUDevice, model: DepthEngine, canvases: HTML
       });
     }
     device.queue.copyExternalImageToTexture({ source }, { texture: tex }, [W, H]);
-    device.queue.writeBuffer(config, 0, new Float32Array([w, h, +mirror, history]));
+    device.queue.writeBuffer(config, 0, new Float32Array([w, h, +mirror, +hasHistory]));
     const enc = device.createCommandEncoder(),
       pass = enc.beginComputePass();
     pass.setPipeline(grab);
@@ -172,12 +138,7 @@ export function createView(device: GPUDevice, model: DepthEngine, canvases: HTML
     const enc = device.createCommandEncoder();
     if (update) {
       const p = enc.beginComputePass();
-      p.setPipeline(range);
-      p.setBindGroup(0, rangeGroup);
-      p.dispatchWorkgroups(1);
-      p.setPipeline(smooth);
-      p.setBindGroup(0, smoothGroup);
-      p.dispatchWorkgroups(Math.ceil((w * h) / 256));
+      stabilizer.run(p);
       p.end();
     }
     const aspect = canvases[2]!.clientWidth / Math.max(1, canvases[2]!.clientHeight);
@@ -282,7 +243,8 @@ export function createView(device: GPUDevice, model: DepthEngine, canvases: HTML
     draw,
     exportPLY,
     dispose() {
-      for (const b of [points, bounds, config, settings]) b.destroy();
+      stabilizer.dispose();
+      for (const b of [points, config, settings]) b.destroy();
       tex?.destroy();
       depth?.destroy();
       contexts.forEach((ctx) => ctx.unconfigure());

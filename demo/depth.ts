@@ -148,7 +148,7 @@ async function boot() {
     setBootStep(3, "active", "WARMUP");
     setBootProgress(94, `RUNNING FIRST PREDICTION · ${width} × ${height}`);
     // Pay cold shader costs behind the loading screen, including the render pipelines.
-    view.feed(source, !!stream, 0);
+    view.feed(source, !!stream, false);
     await engine.run();
     view.draw(true);
     await device.queue.onSubmittedWorkDone();
@@ -178,7 +178,7 @@ async function boot() {
     busy = true;
     try {
       let start = performance.now();
-      view.feed(source, !!stream, hasFrame && source === video ? 0.67 : 0);
+      view.feed(source, !!stream, hasFrame && source === video);
       const sampleTime = frames % 90 === 0;
       const result = await engine.run(sampleTime);
       if (closed) return;
@@ -187,7 +187,7 @@ async function boot() {
       // report a second, uninstrumented frame just like the live fast path.
       if (source !== video) {
         start = performance.now();
-        view.feed(source, false, 0);
+        view.feed(source, false, false);
         await engine.run();
       }
       view.draw(true);
@@ -408,6 +408,7 @@ async function boot() {
       }
       if (frozen || changing || closed) return;
       windowTime = windowFrames = 0;
+      hasFrame = false; // The scene may have changed while the camera was frozen.
       schedule();
       status("LIVE · RELATIVE DEPTH");
     }
