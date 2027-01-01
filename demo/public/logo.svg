@@ -1,57 +1,76 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40" shape-rendering="crispEdges">
-  <!-- Layer 2 (back tensor slice) -->
-  <g transform="translate(10,10)">
-    <rect x="0" y="0" width="28" height="28" fill="#030805" stroke="#173820" stroke-width="1" />
-    <rect x="3" y="3" width="6" height="6" fill="#1e542e" />
-    <rect x="11" y="3" width="6" height="6" fill="#1e542e" />
-    <rect x="19" y="3" width="6" height="6" fill="#1e542e" />
-    <rect x="3" y="11" width="6" height="6" fill="#0d2113" />
-    <rect x="11" y="11" width="6" height="6" fill="#1e542e" />
-    <rect x="19" y="11" width="6" height="6" fill="#0d2113" />
-    <rect x="3" y="19" width="6" height="6" fill="#0d2113" />
-    <rect x="11" y="19" width="6" height="6" fill="#1e542e" />
-    <rect x="19" y="19" width="6" height="6" fill="#0d2113" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="40" height="40">
+  <title>TensorScript v2</title>
+  <g id="base" fill="#027336">
+    <path d="M139 695 190 667 275 716 224 746Z"/>
+    <path d="M749 716 833 667 885 695 801 745Z"/>
+    <path d="M38 752 126 702 213 751 128 802Z"/>
+    <path d="M811 751 896 702 985 751 899 802Z"/>
+    <path d="M236 751 288 723 372 772 321 802Z"/>
+    <path d="M652 772 737 723 787 751 703 802Z"/>
+    <path d="M138 808 223 759 310 807 226 858Z"/>
+    <path d="M713 808 797 759 886 808 800 858Z"/>
+    <path d="M333 807 385 779 466 826 415 856Z"/>
+    <path d="M559 826 639 780 690 807 609 856Z"/>
+    <path d="M236 864 321 815 404 862 321 913Z"/>
+    <path d="M620 862 703 815 788 864 702 912Z"/>
+    <path d="M428 862 477 833 512 853 549 834 596 862 513 912Z"/>
+    <path d="M332 918 414 870 501 918 418 968Z"/>
+    <path d="M523 918 606 870 692 918 609 968Z"/>
+    <path d="M428 974 510 926 596 974 512 1024Z"/>
   </g>
-
-  <!-- Layer 1 (mid tensor slice) -->
-  <g transform="translate(5,5)">
-    <rect x="0" y="0" width="28" height="28" fill="#040a06" stroke="#286339" stroke-width="1" />
-    <rect x="3" y="3" width="6" height="6" fill="#359952" />
-    <rect x="11" y="3" width="6" height="6" fill="#359952" />
-    <rect x="19" y="3" width="6" height="6" fill="#359952" />
-    <rect x="3" y="11" width="6" height="6" fill="#122b19" />
-    <rect x="11" y="11" width="6" height="6" fill="#359952" />
-    <rect x="19" y="11" width="6" height="6" fill="#122b19" />
-    <rect x="3" y="19" width="6" height="6" fill="#122b19" />
-    <rect x="11" y="19" width="6" height="6" fill="#359952" />
-    <rect x="19" y="19" width="6" height="6" fill="#122b19" />
+  <g id="middle" fill="#07904d">
+    <path d="M136 468 203 432 285 479 219 516Z"/>
+    <path d="M739 479 820 432 887 468 804 516Z"/>
+    <path d="M38 523 123 475 209 522 126 572Z"/>
+    <path d="M814 522 900 475 986 523 898 572Z"/>
+    <path d="M232 522 297 485 382 534 316 571Z"/>
+    <path d="M642 534 726 486 791 522 707 571Z"/>
+    <path d="M717 577 802 529 888 577 804 626Z"/>
+    <path d="M136 577 218 530 306 577 222 627Z"/>
+    <path d="M329 577 395 541 477 588 413 626Z"/>
+    <path d="M547 589 630 541 694 577 610 626Z"/>
+    <path d="M233 632 317 584 402 631 319 681Z"/>
+    <path d="M620 632 705 584 791 632 706 681Z"/>
+    <path d="M426 631 489 595 512 609 536 596 597 631 512 681Z"/>
+    <path d="M330 686 413 639 500 686 416 736Z"/>
+    <path d="M523 687 607 639 694 686 609 736Z"/>
+    <path d="M427 741 510 694 597 741 513 791Z"/>
   </g>
-
-  <!-- Layer 0 (front tensor slice) -->
-  <g transform="translate(1,1)">
-    <rect x="0" y="0" width="28" height="28" fill="#050d07" stroke="#45995c" stroke-width="1" />
-    <!-- Non-T matrix cells -->
-    <g fill="#122b1a" stroke="#275435" stroke-width="1">
-      <rect x="3" y="11" width="6" height="6" />
-      <rect x="19" y="11" width="6" height="6" />
-      <rect x="3" y="19" width="6" height="6" />
-      <rect x="19" y="19" width="6" height="6" />
-    </g>
-    <!-- T tensor cells -->
-    <g fill="#7ee787">
-      <rect x="3" y="3" width="6" height="6" />
-      <rect x="11" y="3" width="6" height="6" />
-      <rect x="19" y="3" width="6" height="6" />
-      <rect x="11" y="11" width="6" height="6" />
-      <rect x="11" y="19" width="6" height="6" />
-    </g>
-    <!-- Subtle crisp phosphor top-edge highlight on T cells -->
-    <g fill="#c6fce0">
-      <rect x="3" y="3" width="6" height="1" />
-      <rect x="11" y="3" width="6" height="1" />
-      <rect x="19" y="3" width="6" height="1" />
-      <rect x="11" y="11" width="6" height="1" />
-      <rect x="11" y="19" width="6" height="1" />
-    </g>
+  <g id="front" fill="#0d723e">
+    <path d="M137 212 225 163 309 213 222 264Z"/>
+    <path d="M715 213 799 163 887 213 802 264Z"/>
+    <path d="M332 213 415 165 501 213 417 264Z"/>
+    <path d="M523 213 606 165 691 213 608 264Z"/>
+    <path d="M36 269 124 220 210 269 123 321Z"/>
+    <path d="M813 270 897 220 988 269 903 321Z"/>
+    <path d="M234 270 319 221 405 270 320 320Z"/>
+    <path d="M619 270 701 221 790 270 707 320Z"/>
+  </g>
+  <g id="shade" fill="#04562e">
+    <path d="M134 327 221 277 306 326 220 378Z"/>
+    <path d="M331 326 415 277 501 326 417 377Z"/>
+    <path d="M523 326 607 277 694 326 611 377Z"/>
+    <path d="M718 326 804 278 890 327 804 378Z"/>
+    <path d="M231 384 317 334 403 383 318 435Z"/>
+    <path d="M621 383 708 334 794 384 707 435Z"/>
+    <path d="M328 441 414 391 501 440 415 492Z"/>
+    <path d="M524 440 611 391 696 441 608 491Z"/>
+  </g>
+  <g id="letter" fill="#6fee82">
+    <path d="M427 47 510 0 594 46 512 96Z"/>
+    <path d="M332 101 418 54 500 102 414 151Z"/>
+    <path d="M523 102 605 54 691 101 608 152Z"/>
+    <path d="M236 156 322 108 405 157 319 207Z"/>
+    <path d="M618 157 702 108 787 156 705 207Z"/>
+    <path d="M428 157 511 109 596 157 513 208Z"/>
+    <path d="M453 187 501 214 453 242Z"/>
+    <path d="M524 213 574 185 575 222 573 244Z"/>
+    <path d="M428 269 510 221 596 269 514 320Z"/>
+    <path d="M451 311 453 298 500 326 451 356Z"/>
+    <path d="M524 326 573 297 576 308 576 357Z"/>
+    <path d="M427 383 511 333 597 383 514 434Z"/>
+    <path d="M449 425 452 412 500 440 449 471Z"/>
+    <path d="M524 441 577 411 577 472Z"/>
+    <path d="M426 497 510 448 599 497 513 549Z"/>
   </g>
 </svg>
