@@ -6,7 +6,7 @@ The policy is a small **action transformer trained from scratch**. Its four inpu
 
 ## Watch the best policy
 
-[Watch best](https://xnought.github.io/tensorscript2/flight.html?watch=best) opens the strongest verified agent saved in this browser. On the first visit it trains until a policy passes the Standard course check. The checkpoint stores the 1,512 action probabilities needed for greedy play. Reloading rechecks those probabilities. Training weights and Adam state stay in memory only.
+Select **Watch Best** in [Sky Pup](https://xnought.github.io/tensorscript2/flight.html) to see the strongest verified agent saved in this browser. Before verification, the button follows the policy with the highest average Standard placement score so far. Training continues during playback. The checkpoint stores the 1,512 action probabilities needed for greedy play. Reloading rechecks those probabilities. Training weights and Adam state stay in memory only.
 
 [The verifier](../src/flight/champion.ts) starts at the initial height and velocity. For each reachable pair at a gate boundary it tries all 141 legal next gate centers with the same physics and greedy action rule as the demo. A collision rejects the policy. Each new exit pair goes back into the queue. When the queue empties, every possible next gate leads to another safe state. This covers arbitrary sequences at the tested gap and wider, because the agent never reads gap width. The guarantee is specific to this simulator and its fixed gate spacing. It excludes narrower gaps, stochastic training flights and the increasingly difficult race.
 
@@ -16,7 +16,7 @@ On an M3 Max in Chromium, the default 5.27M policy first passed at batch 35. It 
 
 Four Web Workers sample 16 groups each against the same frozen policy. Each group contains 16 flights, giving 1,024 initial flights per update. DAPO can try up to 64 groups per worker to replace ties. The combined loss weights each worker by its retained action count for DAPO and equally for GRPO. Workers send signed loss accumulators and course seeds. Each tile reconstructs its exact group, plays it at high speed, then switches to the latest batch. Tiles can show different batches. Training never waits for playback.
 
-MAX runs as fast as simulation and WebGPU allow. Flights per second counts every attempt, including replacement groups. Batches per second counts sampling rounds, including all-tied rounds that skip Adam. Click a tile to inspect the actual policy and course from that batch. Use **Train** after the first verified solution to keep advancing the curriculum.
+MAX runs as fast as simulation and WebGPU allow. Flights per second counts every attempt, including replacement groups. Batches per second counts sampling rounds, including all-tied rounds that skip Adam. Click a tile to inspect the actual policy and course from that batch. The opening zooms in on one untrained group that fails the first gate. These batch-zero flights never enter the optimizer. Training begins as the view pulls back to all 64 groups. Reduced motion skips the opening. PTS shows gates cleared so far by the leading pup in that replay. R shows the final mean reward for the group.
 
 ## Compare training methods
 
@@ -54,7 +54,7 @@ In the eight-group benchmark, each course starts 16 independent flights from the
 
 The browser chart reports the initial 64 groups before filtering. All 64 shows useful groups first. The group menu also lists rejected ties. The last 100 batches can be replayed from their policy tables, seeds and course settings. Playback speed and training throughput are independent.
 
-Progressive starts at five gates and 84 pixels. Three consecutive qualifying checks on separate placement courses move the difficulty up one level. The mean gate threshold starts at 30 and decreases by eight per level to a minimum of 10. Each level narrows gaps by four pixels down to 48 and adds three gates up to 20. Progressive waits at 76 pixels until Standard is verified, then pauses once. Evaluation uses greedy actions on 16 separate fixed courses, capped at 100 gates. Racing continues until the human crashes, narrowing the gap every five gates to a minimum of 48 pixels.
+Progressive starts at five gates and 84 pixels. Three consecutive qualifying checks on separate placement courses move the difficulty up one level. The mean gate threshold starts at 30 and decreases by eight per level to a minimum of 10. Each level narrows gaps by four pixels down to 48 and adds three gates up to 20. Progressive waits at 76 pixels until Standard is verified, then keeps advancing automatically. Evaluation uses greedy actions on 16 separate fixed courses, capped at 100 gates. Racing continues until the human crashes, narrowing the gap every five gates to a minimum of 48 pixels.
 
 ## GPU profile
 

@@ -1,4 +1,12 @@
-import { certify, loadChampion, saveChampion, soloFlight, STANDARD } from "../src/flight/champion.js";
+import { createIntro } from "./flight-intro.js";
+import {
+  type Champion,
+  certify,
+  loadChampion,
+  saveChampion,
+  soloFlight,
+  STANDARD,
+} from "../src/flight/champion.js";
 import { initWebGPU } from "../src/runtime/device.js";
 import { createTrainer } from "../src/flight/model.js";
 import {
@@ -74,7 +82,9 @@ async function boot() {
   let progressive = true;
   let best = loadChampion(),
     solved = false;
-  let autoWatch = new URLSearchParams(location.search).get("watch") === "best";
+  let contender: Champion | undefined,
+    bestMean = -1;
+  let watching: Champion | undefined;
   let solo: ReturnType<typeof soloFlight> | undefined;
   let lastSolo = 0,
     soloSpeed = 2,
@@ -94,7 +104,7 @@ async function boot() {
     current = initial;
   setBootStep(2, "done", "READY");
   setBootStep(3, "active", "RUN");
-  setBootProgress(75, "COMPILING GRADIENTS AND ADAM");
+  setBootProgress(75, "SAMPLING UNTRAINED GROUPS");
   let latest: Snapshot, shown: Snapshot;
   let shownRuns: Run[] = [];
   const lanes: { snapshot: Snapshot; runs: Run[]; lead: number; start: number; duration: number }[] = [];
@@ -152,8 +162,8 @@ async function boot() {
       el("speed").hidden = false;
       button("all").setAttribute("aria-pressed", "false");
       text("watch", "EXIT SOLO");
-      text("status", "WATCHING");
-      text("pause", soloPaused ? "▶ PLAY" : "Ⅱ PAUSE");
+      text("status", (running ? "TRAINING" : "PAUSED") + " · BATCH " + iteration);
+      text("pause", soloPaused ? "▶ PLAY FLIGHT" : "Ⅱ PAUSE FLIGHT");
       button("step").disabled = button("reset").disabled = button("play").disabled = true;
       select("method").disabled =
         select("course").disabled =
@@ -164,10 +174,10 @@ async function boot() {
     }
     el("layout").classList.remove("solo");
     text("watch", "WATCH BEST");
-    button("watch").disabled = !best || racing;
+    button("watch").disabled = !(best || contender) || racing;
     button("watch").title = best
       ? "Watch verified batch " + best.batch + " at " + best.gap + " px"
-      : "Unlock by clearing every reachable Standard gate";
+      : "Watch the strongest policy so far on Standard";
     el("single").hidden = false;
     select("pace").disabled = button("play").disabled = false;
     button("pause").disabled = racing;
@@ -177,7 +187,7 @@ async function boot() {
     for (const id of ["ghosts", "replay", "group", "pin", "speed", "all", "single", "grid", "list"])
       (el(id) as HTMLButtonElement).disabled = racing;
     text("pause", running ? "Ⅱ PAUSE" : "▶ TRAIN");
-    text("status", racing ? "RACING" : running ? "TRAINING" : solved ? "SOLVED" : "PAUSED");
+    text("status", racing ? "RACING" : running ? "TRAINING" : "PAUSED");
     text("play", racing ? "EXIT RACE" : "PLAY VS AI");
     el("layout").classList.toggle("wall", all && !racing);
     el("stage").hidden = all && !racing;
@@ -200,10 +210,7 @@ async function boot() {
     if (all) {
       lanes.length = 0;
       text("round", "64 GROUPS × 16 PUPS");
-      text(
-        "caption",
-        solved && !running ? "STANDARD SOLVED · WATCH BEST OR TRAIN ON" : "SELECT A GROUP TO INSPECT REWARDS",
-      );
+      text("caption", "PTS = GATES CLEARED · R = MEAN REWARD");
       return;
     }
     group = Math.min(index, groups.length - 1);
@@ -236,7 +243,10 @@ async function boot() {
     ctx.imageSmoothingEnabled = false;
     const label = document.createElement("small");
     label.textContent = num(index + 1);
-    b.append(canvas, label, document.createElement("span"));
+    const points = document.createElement("b");
+    points.className = "points";
+    points.textContent = "0 PTS";
+    b.append(canvas, label, points, document.createElement("span"));
     b.onclick = action;
     el(id).appendChild(b);
     return ctx;
@@ -251,8 +261,27 @@ async function boot() {
       }),
     );
   }
+  const intro = createIntro(el("fleet"), views);
+  function showPoints(ctx: CanvasRenderingContext2D, score: number) {
+    const node = ctx.canvas.parentElement!.querySelector(".points")!;
+    const value = score + " PTS";
+    if (node.textContent !== value) node.textContent = value;
+  }
+  function startSolo() {
+    watching = (best ?? contender)!;
+    solo = soloFlight(watching, Math.floor(Math.random() * 2 ** 32));
+    lastSolo = 0;
+    text("round", watching.model + " · BATCH " + watching.batch + " · " + watching.gap + " PX");
+    text(
+      "caption",
+      watching.transitions
+        ? "VERIFIED · " + watching.transitions.toLocaleString("en-US") + " TRANSITIONS"
+        : "BEST SO FAR · STANDARD",
+    );
+  }
   function leaveSolo() {
     solo = undefined;
+    watching = undefined;
     select("speed").value = String(replaySpeed);
     controls();
     if (all) replay(latest);
@@ -263,16 +292,12 @@ async function boot() {
       leaveSolo();
       return;
     }
-    if (!best || racing) return;
-    autoWatch = false;
-    running = false;
-    solo = soloFlight(best, Math.floor(Math.random() * 2 ** 32));
-    lastSolo = 0;
+    if (!(best || contender) || racing) return;
+    startSolo();
     soloPaused = false;
     el("finish").hidden = true;
     select("speed").value = String(soloSpeed);
-    text("round", best.model + " · BATCH " + best.batch + " · " + best.gap + " PX");
-    text("caption", "VERIFIED · " + best.transitions.toLocaleString("en-US") + " TRANSITIONS");
+
     controls();
   };
   function watch(now: number) {
@@ -280,12 +305,16 @@ async function boot() {
       lastSolo && !soloPaused ? (Math.min(100, Math.max(0, now - lastSolo)) * soloSpeed) / 100 : 0;
     lastSolo = now;
     const frame = solo!(delta);
-    draw(frame.gates, best!.gap, frame.clock, [frame.pup], 0, frame.score, now * 0.019, boxes, false);
+    if (frame.crashed) {
+      startSolo();
+      return;
+    }
+    draw(frame.gates, watching!.gap, frame.clock, [frame.pup], 0, frame.score, now * 0.019, boxes, false);
     text(
       "alive",
       frame.score +
         (frame.score === 1 ? " GATE · " : " GATES · ") +
-        (best!.policy[frame.id]! > 0.5 ? "FLAP" : "GLIDE"),
+        (watching!.policy[frame.id]! > 0.5 ? "FLAP" : "GLIDE"),
     );
   }
   button("all").onclick = () => {
@@ -402,7 +431,10 @@ async function boot() {
       if (pendingReset) {
         pendingReset = false;
         solved = false;
+        contender = undefined;
+        bestMean = -1;
         pin(false);
+        lanes.length = 0;
         gap = +select("course").value;
         progressive = gap === 0;
         method = select("method").value as Method;
@@ -463,9 +495,22 @@ async function boot() {
       iteration = index;
       rewards.push(r.batch.mean);
       if (rewards.length > 100) rewards.shift();
-      // Keep harder training from erasing a verified policy. A first solution
-      // stops Progressive once. Explicitly resuming goes on to harder gaps.
-      if (!solo && r.used && (!solved || index % 20 === 0)) {
+      // Rank early candidates on fixed placement courses. Once a verified
+      // checkpoint exists, keep it independently of the current training gap.
+      if (!best) {
+        const mean = evaluate(current, STANDARD, 3400187).mean;
+        if (mean >= bestMean) {
+          bestMean = mean;
+          contender = {
+            policy: current,
+            batch: index,
+            gap: STANDARD,
+            model: small ? "19.7K" : "5.27M",
+            transitions: 0,
+          };
+        }
+      }
+      if (r.used && (!solved || index % 20 === 0)) {
         const target = solved ? best!.gap - 2 : STANDARD;
         if (target >= 48) {
           let candidate = certify(current, index, small ? "19.7K" : "5.27M", target);
@@ -479,12 +524,12 @@ async function boot() {
               best = candidate;
               saveChampion(best);
             }
-            if (!solved && progressive) running = false;
             solved = true;
           }
         }
       }
-      if (!solo && (index === 1 || (!running && !pinned))) replay(latest, index === 1 ? 0 : group);
+      if (!solo && !pinned && ((index === 1 && (!all || shown.update > 0)) || !running))
+        replay(latest, index === 1 ? 0 : group);
       if (progressive && level < 9 && (solved || level < 2)) {
         // Separate placement courses keep the displayed evaluation held out.
         streak = evaluate(current, gap, 3400187).mean >= Math.max(10, 30 - level * 8) ? streak + 1 : 0;
@@ -559,8 +604,7 @@ async function boot() {
         toggleRace();
         if (pendingFlap) flap();
         pendingFlap = false;
-      } else if (autoWatch && best) button("watch").click();
-      else if (running && select("pace").value === "0" && !document.hidden && document.body.dataset.ready) {
+      } else if (running && select("pace").value === "0" && !document.hidden && document.body.dataset.ready) {
         // A WebGPU readback already yields to the browser. MAX training
         // does not have to wait for a display frame between updates.
         void update().catch(fatal);
@@ -575,7 +619,6 @@ async function boot() {
     }
     running = !running;
     resetRate();
-    if (all && running) text("caption", "SELECT A GROUP TO INSPECT REWARDS");
 
     if (!running && !pinned) replay(latest, group);
     nextUpdate = 0;
@@ -685,30 +728,75 @@ async function boot() {
   });
 
   // Each tile follows a sampled course to its end, then jumps directly to
-  // the newest batch. Training never waits for any canvas or playback timer.
+  // the newest batch. After the opening, playback never blocks training.
+  function newLane(snapshot: Snapshot, i: number, start: number) {
+    const g = snapshot.batch.groups[i]!;
+    const runs = trajectories(snapshot, i),
+      lead = leader(runs);
+    const last = runs[lead]!.frames.at(-1)!;
+    const duration = Math.min(1150, Math.max(350, Math.min(last.hitAt, last.tick) * 9));
+    const tile = views[i]!.canvas.parentElement!;
+    tile.lastElementChild!.textContent = "R " + (g.reward > 0 ? "+" : "") + g.reward.toFixed(2);
+    tile.classList.toggle("out", g.reward < 0);
+    tile.classList.toggle("done", g.reward > 0);
+    tile.title = "Batch " + snapshot.update + " · Group " + (i + 1) + " · Mean reward " + g.reward.toFixed(2);
+    return { snapshot, runs, lead, start, duration };
+  }
+  let waitingForIntro = false;
   function fleet(now: number) {
     let active = 0;
+    const opening = intro.frame(now);
+    waitingForIntro = !!opening?.beforeTraining;
+    const time = intro.time(now);
+    if (!waitingForIntro && iteration === 0 && running) {
+      text("round", "64 GROUPS × 16 PUPS");
+      text("rate", "");
+      text("caption", "PTS = GATES CLEARED · R = MEAN REWARD");
+    }
     for (let i = 0; i < GROUPS; i++) {
       const ctx = views[i]!;
       let lane = lanes[i];
-      if (!lane || now - lane.start >= lane.duration) {
-        const snapshot = running ? latest : shown;
-        const g = snapshot.batch.groups[i]!;
-        const runs = trajectories(snapshot, i),
-          lead = leader(runs);
-        const last = runs[lead]!.frames.at(-1)!;
-        const duration = Math.min(1150, Math.max(350, Math.min(last.hitAt, last.tick) * 9));
-        lane = lanes[i] = { snapshot, runs, lead, start: now, duration };
-        const button = ctx.canvas.parentElement!;
-        button.lastElementChild!.textContent = (g.reward > 0 ? "+" : "") + g.reward.toFixed(2);
-        button.classList.toggle("out", g.reward < 0);
-        button.classList.toggle("done", g.reward > 0);
-        button.title =
-          "Batch " + snapshot.update + " · Group " + (i + 1) + " · Mean reward " + g.reward.toFixed(2);
+      const featured = opening?.index === i;
+      const hold = featured && opening.hold;
+      if (!lane || (!hold && time - lane.start >= lane.duration)) {
+        lane = lanes[i] = newLane(running ? latest : shown, i, time);
       }
       const { snapshot, runs, lead } = lane;
       const last = runs[lead]!.frames.at(-1)!;
-      const t = (Math.min(last.hitAt, last.tick) * (now - lane.start)) / lane.duration;
+      const t =
+        hold && opening.failed
+          ? last.hitAt
+          : Math.min(last.hitAt, last.tick) * Math.max(0, (time - lane.start) / lane.duration);
+      const run = runs[lead]!,
+        at = Math.floor(t),
+        a = run.frames[at]!;
+      showPoints(ctx, a.score);
+      if (featured) {
+        const flyers = interpolateGroup(runs, lead, t, false);
+        draw(
+          snapshot.batch.groups[i]!.gates,
+          snapshot.batch.gap,
+          t,
+          flyers,
+          lead,
+          a.score,
+          now * 0.019,
+          boxes,
+          true,
+        );
+        ctx.drawImage(el("game") as HTMLCanvasElement, 0, 0, ctx.canvas.width, ctx.canvas.height);
+        const alive = flyers.filter((f) => f.live).length;
+        active += alive;
+        if (opening.beforeTraining) {
+          text("status", "UNTRAINED");
+          text("round", "GROUP " + num(i + 1) + " · BATCH 00");
+          text("rate", a.score + " PTS · R " + snapshot.batch.groups[i]!.reward.toFixed(2));
+          text("caption", opening.failed ? "BEFORE TRAINING · GROUP OUT" : "BEFORE TRAINING");
+          text("alive", alive + " / 16 FLYING");
+        }
+        probe(run.ids[Math.min(at, run.ids.length - 1)]!);
+        continue;
+      }
       active += wall(
         ctx,
         snapshot.batch.groups[i]!.gates,
@@ -721,7 +809,24 @@ async function boot() {
       );
       if (i === 0) probe(runs[lead]!.ids[Math.floor(t)]!);
     }
-    text("alive", active.toLocaleString("en-US") + " / 1,024 FLYING");
+    if (!waitingForIntro) text("alive", active.toLocaleString("en-US") + " / 1,024 FLYING");
+  }
+  function interpolateGroup(runs: Run[], lead: number, tick: number, updatePoints: boolean) {
+    return runs.map((r, i) => {
+      const stop = r.frames.at(-1)!.hitAt;
+      const t = Math.min(tick, stop),
+        k = Math.floor(t);
+      const a = r.frames[k]!,
+        b = r.frames[k + 1] ?? a;
+      if (updatePoints) showPoints(tiles[i]!, a.score);
+      return {
+        y: a.y + (b.y - a.y) * (t - k),
+        v: b.v,
+        live: tick < stop,
+        trail: r.frames.slice(Math.max(0, k - 8), k + 1),
+        color: i === lead ? "#ffe465" : "#fff",
+      };
+    });
   }
   function preview(now: number) {
     const batch = shown.batch;
@@ -732,20 +837,7 @@ async function boot() {
     const elapsed = ((now - replayAt) * replaySpeed) / 100;
     const tick = Math.min(duration, Math.max(0, elapsed)),
       at = Math.floor(tick);
-    const flyers = shownRuns.map((r, i) => {
-      const stop = r.frames.at(-1)!.hitAt;
-      const t = Math.min(tick, stop),
-        k = Math.floor(t);
-      const a = r.frames[k]!,
-        b = r.frames[k + 1] ?? a;
-      return {
-        y: a.y + (b.y - a.y) * (t - k),
-        v: b.v,
-        live: tick < stop,
-        trail: r.frames.slice(Math.max(0, at - 8), at + 1),
-        color: i === focus ? "#ffe465" : "#fff",
-      };
-    });
+    const flyers = interpolateGroup(shownRuns, focus, tick, grid);
     const alive = flyers.filter((f) => f.live).length;
     const done = tick >= duration;
     if (grid) mini(gates, batch.gap, tick, flyers, now * 0.019, boxes, tiles);
@@ -810,7 +902,8 @@ async function boot() {
       else if (racing) race(now);
       else if (all) fleet(now);
       else preview(now);
-      if (!solo && running && !busy && now >= nextUpdate) void update().catch(fatal);
+      if (running && !busy && (!all || solo || !waitingForIntro) && now >= nextUpdate)
+        void update().catch(fatal);
       requestAnimationFrame(loop);
     } catch (e) {
       fatal(e);
@@ -823,10 +916,28 @@ async function boot() {
     sampler.dispose();
     ctx.destroy();
   });
-  await update();
+  // Batch zero is an evaluation of the untouched initial policy. None of
+  // these samples enter Adam. The first optimizer step starts on zoom-out.
+  const baseline = await sampler.sample(initial, seedFor(0), gap, method, ticks);
+  if (closed) return;
+  latest = shown = { batch: baseline, update: 0, policy: initial };
+  contender = { policy: initial, batch: 0, gap: STANDARD, model: "5.27M", transitions: 0 };
+  controls();
+  replay(latest);
+  weights(firstHead, firstHead);
+  text("iteration", "BATCH 00");
+  text("mean", baseline.mean.toFixed(2));
+  text("entropy", baseline.entropy.toFixed(2) + " BITS / ACTION");
+  text("eval", evaluate(initial, gap).mean.toFixed(1) + " / 100 GATES");
+  text(
+    "metrics",
+    JSON.stringify({ iteration: 0, groups: GROUPS, parameters: trainer.parameters, solved: false }),
+  );
   setBootStep(3, "done", "READY");
   setBootProgress(100, "FLIGHT READY");
   document.querySelector("main")!.inert = false;
+  views.forEach((_, i) => lanes.push(newLane(latest, i, performance.now())));
+  intro.begin(lanes);
   document.body.dataset.ready = "true";
   dismissBootScreen();
   requestAnimationFrame(loop);

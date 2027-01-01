@@ -57,6 +57,7 @@ export function certify(
 export function soloFlight(best: Champion, seed: number) {
   let gates = course(seed, 260);
   const trail = [start()];
+  let crashed = false;
   let clock = 0,
     offset = 0;
   return (delta: number) => {
@@ -75,13 +76,17 @@ export function soloFlight(best: Champion, seed: number) {
     while (s.tick <= Math.floor(clock)) {
       const next = { ...s };
       advance(next, gates, best.policy[stateId(s, gates)]! > 0.5, best.gap);
-      if (next.dead) throw Error("Verified flight left the reachable states");
+      if (next.dead) {
+        if (best.transitions) throw Error("Verified flight left the reachable states");
+        crashed = true;
+      }
       trail.push(next);
       if (trail.length > 10) trail.shift();
       s = next;
     }
     const a = trail.at(-2)!;
     return {
+      crashed,
       gates,
       clock,
       score: offset + a.score,
